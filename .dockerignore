@@ -1,0 +1,14 @@
+.git
+.venv
+venv
+data
+logs
+.env
+*.session
+*.session-journal
+*.db
+__pycache__
+.pytest_cache
+tests
+*.bat
+*.vbs

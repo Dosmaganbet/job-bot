@@ -1,0 +1,271 @@
+"""Читатель: заходит в Telegram под вашим аккаунтом и ТОЛЬКО читает группы из списка источников.
+
+Он ничего не пишет, не ставит реакции, не отмечает прочитанным и не вступает в группы.
+Личные чаты и группы не из списка полностью игнорируются (даже не сохраняются).
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import re
+import time
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+
+from telethon import TelegramClient, events, functions, types, utils
+from telethon.errors import (
+    AuthKeyDuplicatedError,
+    AuthKeyUnregisteredError,
+    ChannelInvalidError,
+    ChannelPrivateError,
+    ChatForbiddenError,
+    FloodWaitError,
+    InviteHashExpiredError,
+    InviteHashInvalidError,
+    SessionRevokedError,
+    UserDeactivatedError,
+    UsernameInvalidError,
+    UsernameNotOccupiedError,
+)
+
+from .config import Settings
+from .db import Database
+from .service import Incoming, VacancyService
+
+log = logging.getLogger(__name__)
+
+SYNC_INTERVAL = 300        # раз в 5 минут проверяем, не пропущено ли что-то (страховка)
+PAUSE_BETWEEN_GROUPS = 2   # пауза между группами при чтении истории, секунд
+HISTORY_WAIT = 1           # пауза между порциями истории (по 100 сообщений), секунд
+MAX_HISTORY_PER_GROUP = 3000
+
+FATAL_AUTH = (AuthKeyUnregisteredError, AuthKeyDuplicatedError, SessionRevokedError, UserDeactivatedError)
+LOST_ACCESS = (ChannelPrivateError, ChatForbiddenError, ChannelInvalidError)
+
+
+class ReaderError(Exception):
+    """Понятная ошибка для админа (например, «аккаунт не состоит в группе»)."""
+
+
+@dataclass
+class ChatInfo:
+    chat_id: int
+    title: str
+    username: str | None
+
+
+class Reader:
+    def __init__(self, settings: Settings, db: Database, service: VacancyService,
+                 client: TelegramClient | None = None):
+        self.settings = settings
+        self.db = db
+        self.service = service
+        self.client = client or TelegramClient(
+            str(settings.session_path), settings.api_id, settings.api_hash,
+            flood_sleep_threshold=120,   # короткие FloodWait Telethon переждёт сам
+            connection_retries=None,     # переподключаться бесконечно (пропал интернет)
+            retry_delay=10,
+            auto_reconnect=True,
+            device_model="job-bot reader",
+        )
+        self.source_ids: set[int] = set()
+        self.available = False
+        self.status = "ещё не запущен"
+        self._alerts: dict[str, float] = {}
+        self._sync_lock = asyncio.Lock()
+        self.client.add_event_handler(self._on_new, events.NewMessage())
+        self.client.add_event_handler(self._on_edit, events.MessageEdited())
+
+    # ---------- уведомления админу (не чаще раза в час на одну тему) ----------
+    def alert(self, key: str, text: str) -> None:
+        t = time.monotonic()
+        if t - self._alerts.get(key, -1e9) < 3600:
+            return
+        self._alerts[key] = t
+        self.service.notify_admin(text)
+
+    async def reload_sources(self) -> None:
+        self.source_ids = {s.chat_id for s in await self.db.list_sources()}
+
+    # ---------- события в реальном времени ----------
+    def _to_incoming(self, msg) -> Incoming:
+        return Incoming(msg.chat_id, msg.id, int(msg.date.timestamp()), msg.message or "")
+
+    async def _on_new(self, event) -> None:
+        if event.chat_id not in self.source_ids or event.message.action:
+            return
+        try:
+            m = await self.service.ingest(self._to_incoming(event.message))
+            if m:
+                await self.service.deliver([m])
+        except Exception:
+            log.exception("Ошибка при обработке нового сообщения")
+            self.alert("handler", "Ошибка при обработке нового сообщения, подробности в логах")
+
+    async def _on_edit(self, event) -> None:
+        if event.chat_id not in self.source_ids:
+            return
+        try:
+            m = await self.service.ingest(self._to_incoming(event.message))
+            if m:  # текст изменился — возможно, теперь вакансия подходит кому-то ещё
+                await self.service.deliver([m])
+        except Exception:
+            log.exception("Ошибка при обработке отредактированного сообщения")
+
+    # ---------- подтягивание пропущенного ----------
+    async def _entity(self, chat_id: int):
+        try:
+            return await self.client.get_entity(chat_id)
+        except ValueError:
+            # В кэше сессии нет этой группы — обновим список диалогов один раз
+            await self.client.get_dialogs()
+            return await self.client.get_entity(chat_id)
+
+    async def fetch_missed(self, chat_id: int, last_id: int) -> list:
+        """Сообщения новее last_id, но не старше LOOKBACK_DAYS дней (от старых к новым)."""
+        cutoff = datetime.now(timezone.utc) - timedelta(days=self.settings.lookback_days)
+        entity = await self._entity(chat_id)
+        out = []
+        # Идём от новых к старым и останавливаемся на границе — так не читаем лишнюю историю.
+        async for msg in self.client.iter_messages(entity, min_id=last_id, wait_time=HISTORY_WAIT,
+                                                   limit=MAX_HISTORY_PER_GROUP):
+            if msg.date < cutoff:
+                break
+            if not msg.action:
+                out.append(msg)
+        out.reverse()
+        return out
+
+    async def sync_all(self, backlog: bool) -> int:
+        """Проходит по всем группам-источникам и забирает то, что пропустили."""
+        async with self._sync_lock:
+            await self.reload_sources()
+            fresh = []
+            for src in await self.db.list_sources():
+                for attempt in range(2):
+                    try:
+                        msgs = await self.fetch_missed(src.chat_id, src.last_message_id)
+                        for msg in msgs:
+                            m = await self.service.ingest(self._to_incoming(msg))
+                            if m:
+                                fresh.append(m)
+                        if src.last_error:
+                            await self.db.set_source_error(src.chat_id, None)
+                        break
+                    except FloodWaitError as e:
+                        log.warning("FloodWait %s с при чтении «%s» — жду", e.seconds, src.title)
+                        await asyncio.sleep(e.seconds + 1)
+                    except LOST_ACCESS + (ValueError,) as e:
+                        err = "нет доступа к группе (аккаунт удалён из группы или группа закрыта)"
+                        log.warning("«%s»: %s (%s)", src.title, err, type(e).__name__)
+                        if src.last_error != err:
+                            await self.db.set_source_error(src.chat_id, err)
+                            self.service.notify_admin(f"Читатель потерял доступ к группе «{src.title}»: {err}")
+                        break
+                await asyncio.sleep(PAUSE_BETWEEN_GROUPS)
+            fresh.sort(key=lambda m: m.date)
+            sent = await self.service.deliver(fresh, backlog=backlog)
+            if fresh:
+                log.info("Подтянуто сообщений: %s, поставлено в отправку вакансий: %s", len(fresh), sent)
+            return sent
+
+    # ---------- главный цикл ----------
+    async def run(self) -> None:
+        """Подключается, подтягивает пропущенное и слушает новые сообщения. Переподключается при сбоях."""
+        first = True
+        delay = 10
+        while True:
+            try:
+                if not self.client.is_connected():
+                    await self.client.connect()
+                if not await self.client.is_user_authorized():
+                    self.status = "не выполнен вход — запустите login.bat"
+                    log.error("Читатель: вход в Telegram не выполнен. Запустите login.bat и перезапустите бота.")
+                    self.service.notify_admin(
+                        "Читатель не может войти в Telegram. Остановите бота, запустите login.bat, "
+                        "введите номер и код в окне терминала, затем снова запустите start.bat.")
+                    await self.client.disconnect()
+                    return
+                me = await self.client.get_me()
+                log.info("Читатель вошёл в Telegram (id %s)", me.id)
+                self.available = True
+                self.status = "работает"
+                await self.sync_all(backlog=first)
+                first = False
+                delay = 10
+                while True:
+                    await asyncio.sleep(SYNC_INTERVAL)
+                    if not self.client.is_connected():
+                        break
+                    await self.sync_all(backlog=False)
+            except asyncio.CancelledError:
+                raise
+            except FATAL_AUTH as e:
+                self.available = False
+                self.status = "сессия недействительна — нужен повторный вход (login.bat)"
+                log.error("Сессия Telegram недействительна: %s", type(e).__name__)
+                self.service.notify_admin(
+                    "Сессия Telegram читателя стала недействительной (возможно, её завершили в настройках "
+                    "Telegram или она используется на двух компьютерах сразу). Запустите login.bat заново.")
+                return
+            except Exception as e:
+                self.available = False
+                self.status = f"сбой, переподключение через {delay} с"
+                log.exception("Сбой читателя, переподключусь через %s с", delay)
+                self.alert("reader-crash", f"Сбой читателя: {type(e).__name__}. Пробую переподключиться.")
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, 600)
+
+    async def stop(self) -> None:
+        if self.client.is_connected():
+            await self.client.disconnect()
+
+    # ---------- для команд админа ----------
+    def _require(self) -> None:
+        if not self.available:
+            raise ReaderError(f"Читатель сейчас недоступен: {self.status}")
+
+    async def resolve(self, link: str) -> ChatInfo:
+        """Находит группу по ссылке, @username или ID. Сам в группу НЕ вступает."""
+        self._require()
+        link = link.strip()
+        try:
+            if m := re.search(r"(?:t\.me/\+|t\.me/joinchat/)([\w-]+)", link):
+                inv = await self.client(functions.messages.CheckChatInviteRequest(m.group(1)))
+                if not isinstance(inv, types.ChatInviteAlready):
+                    raise ReaderError("Ваш аккаунт не состоит в этой группе. Вступите в неё вручную "
+                                      "с телефона, затем добавьте снова.")
+                entity = inv.chat
+            elif m := re.search(r"t\.me/c/(\d+)", link):
+                entity = await self._entity(int("-100" + m.group(1)))
+            elif re.fullmatch(r"-?\d+", link):
+                entity = await self._entity(int(link))
+            else:
+                name = re.sub(r"^(https?://)?(www\.)?(t\.me/|telegram\.me/)?@?", "", link).split("/")[0]
+                if not re.fullmatch(r"\w{4,}", name):
+                    raise ReaderError("Не понимаю ссылку. Пример: @jobs_kz или https://t.me/jobs_kz")
+                entity = await self.client.get_entity(name)
+        except (UsernameNotOccupiedError, UsernameInvalidError):
+            raise ReaderError("Группа с таким именем не найдена") from None
+        except (InviteHashExpiredError, InviteHashInvalidError):
+            raise ReaderError("Ссылка-приглашение недействительна или устарела") from None
+        except LOST_ACCESS + (ValueError,):
+            raise ReaderError("Нет доступа: ваш аккаунт не состоит в этой группе") from None
+        except FloodWaitError as e:
+            raise ReaderError(f"Telegram просит подождать {e.seconds} с. Попробуйте позже.") from None
+
+        if isinstance(entity, types.User):
+            raise ReaderError("Это личный аккаунт, а не группа. Личные чаты бот не читает.")
+        if getattr(entity, "left", False):
+            raise ReaderError("Ваш аккаунт не состоит в этой группе. Вступите в неё вручную, затем добавьте снова.")
+        return ChatInfo(utils.get_peer_id(entity), getattr(entity, "title", "") or str(entity.id),
+                        getattr(entity, "username", None))
+
+    async def my_groups(self, limit: int = 300) -> list[ChatInfo]:
+        """Группы и каналы, в которых состоит ваш аккаунт (только список, без чтения сообщений)."""
+        self._require()
+        out = []
+        async for d in self.client.iter_dialogs(limit=limit):
+            if d.is_group or d.is_channel:
+                out.append(ChatInfo(d.id, d.name or str(d.id), getattr(d.entity, "username", None)))
+        return out

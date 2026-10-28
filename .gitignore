@@ -1,0 +1,23 @@
+# Секреты — НИКОГДА не заливать на GitHub
+.env
+*.session
+*.session-journal
+
+# База данных и логи
+data/
+*.db
+*.db-journal
+*.sqlite
+logs/
+*.log
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Редакторы
+.vscode/
+.idea/

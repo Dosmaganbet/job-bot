@@ -1,0 +1,321 @@
+"""Команды администратора (только для ADMIN_ID)."""
+from __future__ import annotations
+
+import asyncio
+import logging
+from datetime import datetime
+from html import escape
+
+from aiogram import Bot, F, Router
+from aiogram.filters import Command, CommandObject
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.types import CallbackQuery, Message
+
+from ..db import Database
+from ..reader import ChatInfo, Reader, ReaderError
+from ..sender import Sender
+from . import keyboards as kb
+from .common import IsAdmin
+
+log = logging.getLogger(__name__)
+
+router = Router(name="admin")
+router.message.filter(IsAdmin())
+router.callback_query.filter(IsAdmin())
+
+PAGE = 10
+_groups_cache: list[ChatInfo] = []   # список «моих групп» для листания страниц
+_tasks: set[asyncio.Task] = set()
+
+
+class AddSource(StatesGroup):
+    waiting = State()
+
+
+def fmt_time(ts: int) -> str:
+    return datetime.fromtimestamp(ts).strftime("%d.%m %H:%M")
+
+
+# ---------- меню ----------
+@router.message(Command("admin"))
+@router.message(F.text == kb.BTN_ADMIN)
+async def admin_menu(message: Message, state: FSMContext) -> None:
+    await state.clear()
+    await message.answer(
+        "<b>Админка</b>\nКоманды: /groups, /mygroups, /addgroup &lt;ссылка&gt;, /delgroup &lt;ID&gt;, "
+        "/invite, /users, /deluser &lt;ID&gt;, /stats", reply_markup=kb.admin_menu())
+
+
+# ---------- группы-источники ----------
+async def add_source(reader: Reader, db: Database, info: ChatInfo) -> str:
+    created = await db.add_source(info.chat_id, info.title, info.username)
+    await reader.reload_sources()
+    # сразу подтянуть вакансии новой группы за последние дни
+    task = asyncio.create_task(reader.sync_all(backlog=True))
+    _tasks.add(task)
+    task.add_done_callback(_tasks.discard)
+    return (f"✅ Группа «{escape(info.title)}» добавлена. Подтягиваю вакансии за последние дни…"
+            if created else f"Группа «{escape(info.title)}» уже в списке.")
+
+
+async def sources_text(db: Database) -> tuple[str, object]:
+    sources = await db.list_sources()
+    if not sources:
+        return "Групп-источников пока нет. Добавьте: «➕ Добавить группу» или /mygroups", None
+    lines = ["<b>Группы-источники</b> (нажмите ❌, чтобы удалить):"]
+    for s in sources:
+        name = f"@{s.username}" if s.username else f"ID {s.chat_id}"
+        warn = f"\n   ⚠️ {escape(s.last_error)}" if s.last_error else ""
+        lines.append(f"• {escape(s.title)} ({name}){warn}")
+    buttons = [[(f"❌ {s.title}"[:60], f"srcdel:{s.chat_id}")] for s in sources[:90]]
+    return "\n".join(lines), kb.inline(buttons)
+
+
+@router.message(Command("groups"))
+async def cmd_groups(message: Message, db: Database) -> None:
+    text, markup = await sources_text(db)
+    await message.answer(text, reply_markup=markup)
+
+
+@router.callback_query(F.data == "adm:sources")
+async def cb_sources(call: CallbackQuery, db: Database) -> None:
+    await call.answer()
+    text, markup = await sources_text(db)
+    await call.message.answer(text, reply_markup=markup)
+
+
+@router.callback_query(F.data.startswith("srcdel:"))
+async def cb_del_source(call: CallbackQuery, db: Database, reader: Reader) -> None:
+    await db.delete_source(int(call.data.split(":", 1)[1]))
+    await reader.reload_sources()
+    await call.answer("Группа удалена")
+    text, markup = await sources_text(db)
+    await call.message.edit_text(text, reply_markup=markup)
+
+
+@router.message(Command("delgroup"))
+async def cmd_delgroup(message: Message, command: CommandObject, db: Database, reader: Reader) -> None:
+    try:
+        chat_id = int((command.args or "").strip())
+    except ValueError:
+        return await message.answer("Пример: /delgroup -1001234567890 (ID видно в /groups)")
+    ok = await db.delete_source(chat_id)
+    await reader.reload_sources()
+    await message.answer("Группа удалена" if ok else "Такой группы нет в списке")
+
+
+async def do_add_link(message: Message, link: str, db: Database, reader: Reader) -> None:
+    try:
+        info = await reader.resolve(link)
+    except ReaderError as e:
+        return await message.answer(f"❌ {escape(str(e))}")
+    await message.answer(await add_source(reader, db, info))
+
+
+@router.message(Command("addgroup"))
+async def cmd_addgroup(message: Message, command: CommandObject, state: FSMContext,
+                       db: Database, reader: Reader) -> None:
+    if command.args:
+        return await do_add_link(message, command.args, db, reader)
+    await state.set_state(AddSource.waiting)
+    await message.answer("Пришлите ссылку на группу или @username.\n"
+                         "Примеры: <code>@jobs_kz</code>, <code>https://t.me/jobs_kz</code>, "
+                         "<code>https://t.me/+AbCdEf123</code>\n"
+                         "Ваш аккаунт должен уже состоять в этой группе — сам бот никуда не вступает.")
+
+
+@router.callback_query(F.data == "adm:addsrc")
+async def cb_addsrc(call: CallbackQuery, state: FSMContext) -> None:
+    await call.answer()
+    await state.set_state(AddSource.waiting)
+    await call.message.answer("Пришлите ссылку на группу или @username "
+                              "(ваш аккаунт должен уже состоять в группе).")
+
+
+@router.message(AddSource.waiting, F.text & ~F.text.in_(kb.MENU_TEXTS))
+async def addsrc_text(message: Message, state: FSMContext, db: Database, reader: Reader) -> None:
+    await state.clear()
+    await do_add_link(message, message.text, db, reader)
+
+
+async def mygroups_page(page: int, db: Database) -> tuple[str, object]:
+    added = {s.chat_id for s in await db.list_sources()}
+    total = len(_groups_cache)
+    pages = max(1, (total + PAGE - 1) // PAGE)
+    page = max(0, min(page, pages - 1))
+    chunk = _groups_cache[page * PAGE:(page + 1) * PAGE]
+    rows = [[((("✅ " if g.chat_id in added else "➕ ") + g.title)[:60], f"mg:t:{g.chat_id}:{page}")]
+            for g in chunk]
+    nav = []
+    if page > 0:
+        nav.append(("⬅️", f"mgp:{page - 1}"))
+    if page < pages - 1:
+        nav.append(("➡️", f"mgp:{page + 1}"))
+    if nav:
+        rows.append(nav)
+    text = (f"<b>Ваши группы и каналы</b> (стр. {page + 1}/{pages}, всего {total}).\n"
+            "➕ — добавить в источники, ✅ — уже добавлена (нажмите, чтобы убрать).")
+    return text, kb.inline(rows)
+
+
+@router.message(Command("mygroups"))
+async def cmd_mygroups(message: Message, db: Database, reader: Reader) -> None:
+    try:
+        _groups_cache[:] = await reader.my_groups()
+    except ReaderError as e:
+        return await message.answer(f"❌ {escape(str(e))}")
+    if not _groups_cache:
+        return await message.answer("Ваш аккаунт не состоит ни в одной группе.")
+    text, markup = await mygroups_page(0, db)
+    await message.answer(text, reply_markup=markup)
+
+
+@router.callback_query(F.data == "adm:mygroups:0")
+async def cb_mygroups(call: CallbackQuery, db: Database, reader: Reader) -> None:
+    try:
+        _groups_cache[:] = await reader.my_groups()
+    except ReaderError as e:
+        return await call.answer(str(e), show_alert=True)
+    await call.answer()
+    if not _groups_cache:
+        return await call.message.answer("Ваш аккаунт не состоит ни в одной группе.")
+    text, markup = await mygroups_page(0, db)
+    await call.message.answer(text, reply_markup=markup)
+
+
+@router.callback_query(F.data.startswith("mgp:"))
+async def cb_mygroups_page(call: CallbackQuery, db: Database) -> None:
+    await call.answer()
+    text, markup = await mygroups_page(int(call.data.split(":")[1]), db)
+    await call.message.edit_text(text, reply_markup=markup)
+
+
+@router.callback_query(F.data.startswith("mg:t:"))
+async def cb_toggle_group(call: CallbackQuery, db: Database, reader: Reader) -> None:
+    _, _, chat_id, page = call.data.split(":")
+    chat_id = int(chat_id)
+    if await db.get_source(chat_id):
+        await db.delete_source(chat_id)
+        await reader.reload_sources()
+        await call.answer("Убрана из источников")
+    else:
+        info = next((g for g in _groups_cache if g.chat_id == chat_id), None)
+        if not info:
+            return await call.answer("Список устарел, откройте его заново", show_alert=True)
+        await add_source(reader, db, info)
+        await call.answer("Добавлена! Подтягиваю вакансии…")
+    text, markup = await mygroups_page(int(page), db)
+    await call.message.edit_text(text, reply_markup=markup)
+
+
+# ---------- приглашения и пользователи ----------
+async def invite_text(db: Database, bot: Bot) -> str:
+    code = await db.create_invite()
+    me = await bot.me()
+    return (f"🎟 Код приглашения: <code>{code}</code>\n"
+            f"Или ссылка для друга: https://t.me/{me.username}?start={code}\n"
+            "Код одноразовый.")
+
+
+@router.message(Command("invite"))
+async def cmd_invite(message: Message, db: Database, bot: Bot) -> None:
+    await message.answer(await invite_text(db, bot))
+
+
+@router.callback_query(F.data == "adm:invite")
+async def cb_invite(call: CallbackQuery, db: Database, bot: Bot) -> None:
+    await call.answer()
+    await call.message.answer(await invite_text(db, bot))
+
+
+async def users_text(db: Database, admin_id: int) -> tuple[str, object]:
+    users = await db.list_users()
+    lines = [f"<b>Пользователи</b> ({len(users)}):"]
+    buttons = []
+    for u in users:
+        mark = " ⏸" if u.paused else ""
+        lines.append(f"• {escape(u.name)} — <code>{u.id}</code>, с {fmt_time(u.joined_at)}{mark}")
+        if u.id != admin_id:
+            buttons.append([(f"🗑 {u.name}"[:60], f"udel:{u.id}")])
+    return "\n".join(lines), kb.inline(buttons[:90]) if buttons else None
+
+
+@router.message(Command("users"))
+async def cmd_users(message: Message, db: Database, settings) -> None:
+    text, markup = await users_text(db, settings.admin_id)
+    await message.answer(text, reply_markup=markup)
+
+
+@router.callback_query(F.data == "adm:users")
+async def cb_users(call: CallbackQuery, db: Database, settings) -> None:
+    await call.answer()
+    text, markup = await users_text(db, settings.admin_id)
+    await call.message.answer(text, reply_markup=markup)
+
+
+@router.callback_query(F.data.startswith("udel:"))
+async def cb_user_del(call: CallbackQuery) -> None:
+    uid = call.data.split(":")[1]
+    await call.answer()
+    await call.message.answer(f"Удалить пользователя <code>{uid}</code>? Он потеряет доступ и все фильтры.",
+                              reply_markup=kb.inline([[("Да, удалить", f"udelok:{uid}"), ("Отмена", "noop")]]))
+
+
+@router.callback_query(F.data.startswith("udelok:"))
+async def cb_user_del_ok(call: CallbackQuery, db: Database, settings) -> None:
+    uid = int(call.data.split(":")[1])
+    if uid == settings.admin_id:
+        return await call.answer("Себя удалить нельзя", show_alert=True)
+    ok = await db.delete_user(uid)
+    await call.answer("Удалён" if ok else "Уже удалён")
+    await call.message.edit_text(f"Пользователь <code>{uid}</code> удалён." if ok else "Пользователя уже нет.")
+
+
+@router.callback_query(F.data == "noop")
+async def cb_noop(call: CallbackQuery) -> None:
+    await call.answer("Отменено")
+    await call.message.delete()
+
+
+@router.message(Command("deluser"))
+async def cmd_deluser(message: Message, command: CommandObject, db: Database, settings) -> None:
+    try:
+        uid = int((command.args or "").strip())
+    except ValueError:
+        return await message.answer("Пример: /deluser 123456789 (ID видно в /users)")
+    if uid == settings.admin_id:
+        return await message.answer("Себя удалить нельзя")
+    await message.answer("Удалён" if await db.delete_user(uid) else "Такого пользователя нет")
+
+
+# ---------- статистика ----------
+async def stats_text(db: Database, reader: Reader, sender: Sender) -> str:
+    c = await db.counters()
+    users = await db.list_users()
+    sources = await db.list_sources()
+    lines = [
+        "<b>Статистика</b>",
+        f"Прочитано сообщений из групп: {c.get('messages_read', 0)}",
+        f"Отправлено вакансий: {c.get('vacancies_sent', 0)}",
+        f"Пользователей: {len(users)} (на паузе: {sum(u.paused for u in users)})",
+        f"Групп-источников: {len(sources)} (с ошибками: {sum(bool(s.last_error) for s in sources)})",
+        f"Читатель: {escape(reader.status)}",
+        f"В очереди на отправку: {sender.pending()}",
+        "",
+        "<b>Когда бот был онлайн</b> (последние запуски):",
+    ]
+    for r in await db.uptime_sessions():
+        lines.append(f"• {fmt_time(r['started_at'])} — {fmt_time(r['last_seen'])}")
+    return "\n".join(lines)
+
+
+@router.message(Command("stats"))
+async def cmd_stats(message: Message, db: Database, reader: Reader, sender: Sender) -> None:
+    await message.answer(await stats_text(db, reader, sender))
+
+
+@router.callback_query(F.data == "adm:stats")
+async def cb_stats(call: CallbackQuery, db: Database, reader: Reader, sender: Sender) -> None:
+    await call.answer()
+    await call.message.answer(await stats_text(db, reader, sender))
