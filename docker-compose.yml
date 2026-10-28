@@ -1,0 +1,16 @@
+services:
+  bot:
+    build: .
+    container_name: job-bot
+    restart: unless-stopped      # перезапуск при сбое и после перезагрузки сервера
+    env_file: .env
+    environment:
+      - TZ=Asia/Almaty
+    volumes:
+      - ./data:/app/data         # база и файл сессии (секретно!)
+      - ./logs:/app/logs
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

@@ -1,0 +1,219 @@
+"""Проверка диалогов бота без настоящего Telegram: запросы к Bot API перехватываются."""
+import re
+from datetime import datetime
+from itertools import count
+
+import pytest
+from aiogram import Bot
+from aiogram.client.session.base import BaseSession
+from aiogram.methods import EditMessageText, GetMe, SendMessage, TelegramMethod
+from aiogram.types import CallbackQuery, Chat, Message, Update, User
+
+from jobbot.app import build_dispatcher
+from jobbot.bot import keyboards as kb
+from jobbot.config import Settings
+from jobbot.filters import EXCLUDE, INCLUDE
+from jobbot.reader import ChatInfo, ReaderError
+
+ADMIN = 1
+FRIEND = 2
+STRANGER = 3
+ids = count(1)
+
+
+class FakeSession(BaseSession):
+    def __init__(self):
+        super().__init__()
+        self.requests: list[TelegramMethod] = []
+
+    async def make_request(self, bot, method, timeout=None):
+        self.requests.append(method)
+        if isinstance(method, GetMe):
+            return User(id=999, is_bot=True, first_name="Bot", username="test_job_bot")
+        if isinstance(method, (SendMessage, EditMessageText)):
+            return Message(message_id=next(ids), date=datetime.now(),
+                           chat=Chat(id=method.chat_id or 0, type="private"), text=method.text)
+        return True
+
+    async def close(self):
+        pass
+
+    async def stream_content(self, *a, **kw):
+        yield b""
+
+
+class FakeReader:
+    status = "работает"
+
+    def __init__(self):
+        self.synced = 0
+
+    async def reload_sources(self):
+        pass
+
+    async def sync_all(self, backlog):
+        self.synced += 1
+
+    async def resolve(self, link):
+        if "bad" in link:
+            raise ReaderError("Группа с таким именем не найдена")
+        return ChatInfo(-100555, "IT Jobs", "itjobs")
+
+    async def my_groups(self):
+        return [ChatInfo(-100555, "IT Jobs", "itjobs"), ChatInfo(-100666, "Работа Астана", None)]
+
+
+class Harness:
+    def __init__(self, db, service, sender):
+        self.session = FakeSession()
+        self.bot = Bot("42:TEST", session=self.session)
+        self.db = db
+        self.reader = FakeReader()
+        settings = Settings(bot_token="42:TEST", api_id=1, api_hash="h", admin_id=ADMIN)
+        self.dp = build_dispatcher(db=db, settings=settings, service=service, reader=self.reader, sender=sender)
+
+    def _user(self, uid):
+        return User(id=uid, is_bot=False, first_name=f"User{uid}")
+
+    async def say(self, uid, text) -> list[str]:
+        start = len(self.session.requests)
+        msg = Message(message_id=next(ids), date=datetime.now(), chat=Chat(id=uid, type="private"),
+                      from_user=self._user(uid), text=text)
+        await self.dp.feed_update(self.bot, Update(update_id=next(ids), message=msg))
+        return self._texts(start)
+
+    async def press(self, uid, data) -> list[str]:
+        start = len(self.session.requests)
+        msg = Message(message_id=next(ids), date=datetime.now(), chat=Chat(id=uid, type="private"),
+                      from_user=self._user(999), text="кнопки")
+        cb = CallbackQuery(id=str(next(ids)), from_user=self._user(uid), chat_instance="x", data=data, message=msg)
+        await self.dp.feed_update(self.bot, Update(update_id=next(ids), callback_query=cb))
+        return self._texts(start)
+
+    def _texts(self, start):
+        return [r.text for r in self.session.requests[start:] if isinstance(r, (SendMessage, EditMessageText))]
+
+    def last_markup(self):
+        for r in reversed(self.session.requests):
+            if isinstance(r, (SendMessage, EditMessageText)) and r.reply_markup is not None:
+                return r.reply_markup
+
+
+@pytest.fixture
+async def h(db, service, sender):
+    return Harness(db, service, sender)
+
+
+async def test_stranger_is_refused(h):
+    out = await h.say(STRANGER, "/start")
+    assert "код приглашения" in out[0]
+    out = await h.say(STRANGER, "привет")
+    assert "только по приглашению" in out[0]
+    out = await h.say(STRANGER, "ABCDEF12")
+    assert "не подошёл" in out[0]
+    out = await h.press(STRANGER, "recent")
+    assert out == []
+    assert await h.db.get_user(STRANGER) is None
+
+
+async def test_invite_and_setup(h):
+    out = await h.say(ADMIN, "/invite")
+    code = re.search(r"<code>([0-9A-F]{8})</code>", out[0]).group(1)
+    assert f"t.me/test_job_bot?start={code}" in out[0]
+
+    out = await h.say(FRIEND, f"/start {code}")
+    assert "Доступ открыт" in out[0] and "Шаг 1 из 3" in out[1]
+
+    # кнопка меню во время настройки не должна сохраниться как слово
+    await h.say(FRIEND, kb.BTN_HELP)
+    assert await h.db.list_words(FRIEND) == []
+
+    await h.say(FRIEND, "/start")
+    out = await h.say(FRIEND, "SOC, pentest*, ***")
+    assert "Добавлено слов: 2" in out[0] and "Не понял: ***" in out[0]
+    assert "Шаг 2 из 3" in out[1]
+    out = await h.press(FRIEND, "setup:skip")
+    assert any("Шаг 3 из 3" in t for t in out)
+    out = await h.say(FRIEND, "Астана*, remote")
+    assert any("Готово" in t for t in out)
+
+    flt = await h.db.get_filter(FRIEND)
+    assert flt.include == ["pentest*", "soc"] and flt.exclude == [] and flt.required == ["remote", "астана*"]
+
+    # код одноразовый
+    out = await h.say(STRANGER, code)
+    assert "не подошёл" in out[0]
+
+
+async def friend(h, words=("soc",)):
+    await h.db.add_user(FRIEND, "Друг")
+    await h.db.add_words(FRIEND, INCLUDE, list(words))
+
+
+async def test_menu_buttons(h):
+    await friend(h)
+    out = await h.say(FRIEND, kb.BTN_FILTERS)
+    assert "<code>soc</code>" in out[0]
+
+    await h.say(FRIEND, kb.BTN_ADD)
+    await h.press(FRIEND, f"addkind:{EXCLUDE}")
+    await h.say(FRIEND, "senior, lead")
+    assert (await h.db.get_filter(FRIEND)).exclude == ["lead", "senior"]
+
+    out = await h.say(FRIEND, kb.BTN_PAUSE)
+    assert "Пауза включена" in out[0]
+    assert (await h.db.get_user(FRIEND)).paused
+    await h.say(FRIEND, kb.BTN_RESUME)
+    assert not (await h.db.get_user(FRIEND)).paused
+
+    await h.say(FRIEND, kb.BTN_DEL)
+    markup = h.last_markup()
+    first = markup.inline_keyboard[0][0].callback_data
+    await h.press(FRIEND, first)
+    assert len(await h.db.list_words(FRIEND)) == 2
+
+    out = await h.say(FRIEND, kb.BTN_RECENT)
+    assert "новых подходящих вакансий нет" in out[0]
+
+    out = await h.say(FRIEND, kb.BTN_HELP)
+    assert "Звёздочка" in out[0]
+
+
+async def test_admin_commands_hidden_from_users(h):
+    await friend(h)
+    out = await h.say(FRIEND, "/stats")
+    assert not any("Статистика" in t for t in out)
+    out = await h.press(FRIEND, "adm:invite")
+    assert out == []
+
+
+async def test_admin_sources(h):
+    out = await h.say(ADMIN, "/addgroup https://t.me/bad_link")
+    assert "не найдена" in out[0]
+    out = await h.say(ADMIN, "/addgroup @itjobs")
+    assert "добавлена" in out[0]
+    assert (await h.db.get_source(-100555)).title == "IT Jobs"
+
+    out = await h.say(ADMIN, "/mygroups")
+    assert "всего 2" in out[0]
+    await h.press(ADMIN, "mg:t:-100666:0")
+    assert await h.db.get_source(-100666)
+    await h.press(ADMIN, "mg:t:-100666:0")          # повторное нажатие убирает группу
+    assert await h.db.get_source(-100666) is None
+
+    out = await h.say(ADMIN, "/groups")
+    assert "IT Jobs" in out[0]
+    await h.press(ADMIN, "srcdel:-100555")
+    assert await h.db.list_sources() == []
+
+
+async def test_admin_users_and_stats(h):
+    await friend(h)
+    out = await h.say(ADMIN, "/users")
+    assert "Друг" in out[0]
+    await h.press(ADMIN, f"udelok:{FRIEND}")
+    assert await h.db.get_user(FRIEND) is None
+    out = await h.say(ADMIN, "/stats")
+    assert "Прочитано сообщений" in out[0] and "работает" in out[0]
+    out = await h.say(ADMIN, kb.BTN_ADMIN)
+    assert "Админка" in out[0]

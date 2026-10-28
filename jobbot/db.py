@@ -1,0 +1,332 @@
+"""База данных SQLite: пользователи, фильтры, группы-источники, сообщения, отправленное."""
+from __future__ import annotations
+
+import secrets
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+import aiosqlite
+
+from .filters import KINDS, UserFilter
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS users (
+    id          INTEGER PRIMARY KEY,          -- Telegram ID пользователя
+    name        TEXT NOT NULL DEFAULT '',
+    joined_at   INTEGER NOT NULL,
+    paused      INTEGER NOT NULL DEFAULT 0,
+    invite_code TEXT
+);
+CREATE TABLE IF NOT EXISTS keywords (
+    id      INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    kind    TEXT NOT NULL,                    -- include / exclude / required
+    word    TEXT NOT NULL,
+    UNIQUE (user_id, kind, word)
+);
+CREATE TABLE IF NOT EXISTS invites (
+    code       TEXT PRIMARY KEY,
+    created_at INTEGER NOT NULL,
+    used_by    INTEGER,
+    used_at    INTEGER
+);
+CREATE TABLE IF NOT EXISTS sources (
+    chat_id         INTEGER PRIMARY KEY,      -- ID группы в формате Telethon (-100...)
+    title           TEXT NOT NULL DEFAULT '',
+    username        TEXT,
+    added_at        INTEGER NOT NULL,
+    last_message_id INTEGER NOT NULL DEFAULT 0,
+    last_error      TEXT
+);
+CREATE TABLE IF NOT EXISTS messages (
+    chat_id    INTEGER NOT NULL,
+    message_id INTEGER NOT NULL,
+    date       INTEGER NOT NULL,              -- время публикации (unix)
+    text       TEXT NOT NULL,
+    text_hash  TEXT NOT NULL,
+    PRIMARY KEY (chat_id, message_id)
+);
+CREATE INDEX IF NOT EXISTS messages_date ON messages(date);
+CREATE TABLE IF NOT EXISTS sent (
+    user_id    INTEGER NOT NULL,
+    text_hash  TEXT NOT NULL,
+    chat_id    INTEGER NOT NULL,
+    message_id INTEGER NOT NULL,
+    sent_at    INTEGER NOT NULL,
+    PRIMARY KEY (user_id, text_hash)
+);
+CREATE INDEX IF NOT EXISTS sent_msg ON sent(user_id, chat_id, message_id);
+CREATE TABLE IF NOT EXISTS counters (
+    name  TEXT PRIMARY KEY,
+    value INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS uptime (
+    started_at INTEGER PRIMARY KEY,
+    last_seen  INTEGER NOT NULL
+);
+"""
+
+
+@dataclass
+class User:
+    id: int
+    name: str
+    joined_at: int
+    paused: bool
+
+
+@dataclass
+class Source:
+    chat_id: int
+    title: str
+    username: str | None
+    last_message_id: int
+    last_error: str | None
+
+
+@dataclass
+class StoredMessage:
+    chat_id: int
+    message_id: int
+    date: int
+    text: str
+    text_hash: str
+
+
+def now() -> int:
+    return int(time.time())
+
+
+class Database:
+    def __init__(self, path: Path | str):
+        self.path = str(path)
+        self.conn: aiosqlite.Connection | None = None
+
+    async def connect(self) -> None:
+        self.conn = await aiosqlite.connect(self.path)
+        self.conn.row_factory = aiosqlite.Row
+        await self.conn.execute("PRAGMA foreign_keys = ON")
+        await self.conn.execute("PRAGMA journal_mode = WAL")
+        await self.conn.executescript(SCHEMA)
+        await self.conn.commit()
+
+    async def close(self) -> None:
+        if self.conn:
+            await self.conn.close()
+            self.conn = None
+
+    async def _exec(self, sql: str, args: tuple = ()) -> aiosqlite.Cursor:
+        cur = await self.conn.execute(sql, args)
+        await self.conn.commit()
+        return cur
+
+    async def _all(self, sql: str, args: tuple = ()) -> list[aiosqlite.Row]:
+        async with self.conn.execute(sql, args) as cur:
+            return list(await cur.fetchall())
+
+    async def _one(self, sql: str, args: tuple = ()) -> aiosqlite.Row | None:
+        async with self.conn.execute(sql, args) as cur:
+            return await cur.fetchone()
+
+    # ---------- приглашения ----------
+    async def create_invite(self) -> str:
+        code = secrets.token_hex(4).upper()
+        await self._exec("INSERT INTO invites(code, created_at) VALUES (?, ?)", (code, now()))
+        return code
+
+    async def use_invite(self, code: str, user_id: int, name: str) -> bool:
+        """Если код существует и не использован — регистрирует пользователя."""
+        code = code.strip().upper()
+        cur = await self.conn.execute(
+            "UPDATE invites SET used_by = ?, used_at = ? WHERE code = ? AND used_by IS NULL",
+            (user_id, now(), code),
+        )
+        if cur.rowcount != 1:
+            await self.conn.rollback()
+            return False
+        await self.conn.execute(
+            "INSERT OR IGNORE INTO users(id, name, joined_at, invite_code) VALUES (?, ?, ?, ?)",
+            (user_id, name, now(), code),
+        )
+        await self.conn.commit()
+        return True
+
+    async def list_invites(self) -> list[aiosqlite.Row]:
+        return await self._all("SELECT * FROM invites WHERE used_by IS NULL ORDER BY created_at DESC")
+
+    # ---------- пользователи ----------
+    async def add_user(self, user_id: int, name: str) -> None:
+        await self._exec(
+            "INSERT OR IGNORE INTO users(id, name, joined_at) VALUES (?, ?, ?)", (user_id, name, now())
+        )
+
+    async def get_user(self, user_id: int) -> User | None:
+        r = await self._one("SELECT * FROM users WHERE id = ?", (user_id,))
+        return User(r["id"], r["name"], r["joined_at"], bool(r["paused"])) if r else None
+
+    async def list_users(self) -> list[User]:
+        rows = await self._all("SELECT * FROM users ORDER BY joined_at")
+        return [User(r["id"], r["name"], r["joined_at"], bool(r["paused"])) for r in rows]
+
+    async def delete_user(self, user_id: int) -> bool:
+        cur = await self._exec("DELETE FROM users WHERE id = ?", (user_id,))
+        await self._exec("DELETE FROM sent WHERE user_id = ?", (user_id,))
+        return cur.rowcount > 0
+
+    async def set_paused(self, user_id: int, paused: bool) -> None:
+        await self._exec("UPDATE users SET paused = ? WHERE id = ?", (int(paused), user_id))
+
+    # ---------- фильтры ----------
+    async def add_words(self, user_id: int, kind: str, words: list[str]) -> int:
+        assert kind in KINDS
+        added = 0
+        for w in words:
+            cur = await self.conn.execute(
+                "INSERT OR IGNORE INTO keywords(user_id, kind, word) VALUES (?, ?, ?)", (user_id, kind, w)
+            )
+            added += cur.rowcount
+        await self.conn.commit()
+        return added
+
+    async def list_words(self, user_id: int) -> list[aiosqlite.Row]:
+        return await self._all("SELECT * FROM keywords WHERE user_id = ? ORDER BY kind, word", (user_id,))
+
+    async def delete_word(self, user_id: int, word_id: int) -> bool:
+        cur = await self._exec("DELETE FROM keywords WHERE id = ? AND user_id = ?", (word_id, user_id))
+        return cur.rowcount > 0
+
+    async def clear_words(self, user_id: int, kind: str) -> None:
+        await self._exec("DELETE FROM keywords WHERE user_id = ? AND kind = ?", (user_id, kind))
+
+    async def get_filter(self, user_id: int) -> UserFilter:
+        lists: dict[str, list[str]] = {k: [] for k in KINDS}
+        for r in await self.list_words(user_id):
+            lists[r["kind"]].append(r["word"])
+        return UserFilter(**lists)
+
+    async def active_filters(self) -> dict[int, UserFilter]:
+        """Фильтры всех пользователей, которые не на паузе."""
+        rows = await self._all(
+            "SELECT k.user_id, k.kind, k.word FROM keywords k JOIN users u ON u.id = k.user_id "
+            "WHERE u.paused = 0"
+        )
+        lists: dict[int, dict[str, list[str]]] = {}
+        for r in rows:
+            lists.setdefault(r["user_id"], {k: [] for k in KINDS})[r["kind"]].append(r["word"])
+        return {uid: UserFilter(**v) for uid, v in lists.items()}
+
+    # ---------- группы-источники ----------
+    async def add_source(self, chat_id: int, title: str, username: str | None) -> bool:
+        cur = await self._exec(
+            "INSERT OR IGNORE INTO sources(chat_id, title, username, added_at) VALUES (?, ?, ?, ?)",
+            (chat_id, title, username, now()),
+        )
+        if cur.rowcount == 0:
+            await self._exec(
+                "UPDATE sources SET title = ?, username = ? WHERE chat_id = ?", (title, username, chat_id)
+            )
+        return cur.rowcount > 0
+
+    async def delete_source(self, chat_id: int) -> bool:
+        cur = await self._exec("DELETE FROM sources WHERE chat_id = ?", (chat_id,))
+        return cur.rowcount > 0
+
+    async def list_sources(self) -> list[Source]:
+        rows = await self._all("SELECT * FROM sources ORDER BY title")
+        return [Source(r["chat_id"], r["title"], r["username"], r["last_message_id"], r["last_error"]) for r in rows]
+
+    async def get_source(self, chat_id: int) -> Source | None:
+        r = await self._one("SELECT * FROM sources WHERE chat_id = ?", (chat_id,))
+        return Source(r["chat_id"], r["title"], r["username"], r["last_message_id"], r["last_error"]) if r else None
+
+    async def update_source_progress(self, chat_id: int, message_id: int) -> None:
+        await self._exec(
+            "UPDATE sources SET last_message_id = MAX(last_message_id, ?) WHERE chat_id = ?",
+            (message_id, chat_id),
+        )
+
+    async def set_source_error(self, chat_id: int, error: str | None) -> None:
+        await self._exec("UPDATE sources SET last_error = ? WHERE chat_id = ?", (error, chat_id))
+
+    # ---------- сообщения ----------
+    async def save_message(self, m: StoredMessage) -> str:
+        """Сохраняет сообщение. Возвращает 'new', 'changed' (текст отредактирован) или 'same'."""
+        old = await self._one(
+            "SELECT text_hash FROM messages WHERE chat_id = ? AND message_id = ?", (m.chat_id, m.message_id)
+        )
+        if old is None:
+            await self._exec(
+                "INSERT INTO messages(chat_id, message_id, date, text, text_hash) VALUES (?, ?, ?, ?, ?)",
+                (m.chat_id, m.message_id, m.date, m.text, m.text_hash),
+            )
+            return "new"
+        if old["text_hash"] == m.text_hash:
+            return "same"
+        await self._exec(
+            "UPDATE messages SET text = ?, text_hash = ? WHERE chat_id = ? AND message_id = ?",
+            (m.text, m.text_hash, m.chat_id, m.message_id),
+        )
+        return "changed"
+
+    async def recent_messages(self, since: int) -> list[StoredMessage]:
+        rows = await self._all(
+            "SELECT * FROM messages WHERE date >= ? AND chat_id IN (SELECT chat_id FROM sources) "
+            "ORDER BY date", (since,)
+        )
+        return [StoredMessage(r["chat_id"], r["message_id"], r["date"], r["text"], r["text_hash"]) for r in rows]
+
+    # ---------- что кому отправлено ----------
+    async def reserve_sent(self, user_id: int, m: StoredMessage) -> bool:
+        """Отмечает вакансию как отправленную. False — этот человек её уже получал
+        (тот же текст из другой группы или то же сообщение до редактирования)."""
+        if await self._one(
+            "SELECT 1 FROM sent WHERE user_id = ? AND chat_id = ? AND message_id = ?",
+            (user_id, m.chat_id, m.message_id),
+        ):
+            return False
+        cur = await self._exec(
+            "INSERT OR IGNORE INTO sent(user_id, text_hash, chat_id, message_id, sent_at) VALUES (?, ?, ?, ?, ?)",
+            (user_id, m.text_hash, m.chat_id, m.message_id, now()),
+        )
+        return cur.rowcount == 1
+
+    async def was_sent(self, user_id: int, m: StoredMessage) -> bool:
+        return bool(await self._one(
+            "SELECT 1 FROM sent WHERE user_id = ? AND (text_hash = ? OR (chat_id = ? AND message_id = ?))",
+            (user_id, m.text_hash, m.chat_id, m.message_id),
+        ))
+
+    async def unreserve_sent(self, user_id: int, text_hash: str) -> None:
+        await self._exec("DELETE FROM sent WHERE user_id = ? AND text_hash = ?", (user_id, text_hash))
+
+    # ---------- статистика ----------
+    async def incr(self, name: str, by: int = 1) -> None:
+        await self._exec(
+            "INSERT INTO counters(name, value) VALUES (?, ?) "
+            "ON CONFLICT(name) DO UPDATE SET value = value + excluded.value",
+            (name, by),
+        )
+
+    async def counters(self) -> dict[str, int]:
+        return {r["name"]: r["value"] for r in await self._all("SELECT * FROM counters")}
+
+    async def heartbeat(self, started_at: int) -> None:
+        await self._exec(
+            "INSERT INTO uptime(started_at, last_seen) VALUES (?, ?) "
+            "ON CONFLICT(started_at) DO UPDATE SET last_seen = excluded.last_seen",
+            (started_at, now()),
+        )
+
+    async def uptime_sessions(self, limit: int = 10) -> list[aiosqlite.Row]:
+        return await self._all("SELECT * FROM uptime ORDER BY started_at DESC LIMIT ?", (limit,))
+
+    # ---------- уборка ----------
+    async def cleanup(self, retention_days: int) -> int:
+        """Удаляет записи старше retention_days дней. Возвращает число удалённых сообщений."""
+        cutoff = now() - retention_days * 86400
+        cur = await self._exec("DELETE FROM messages WHERE date < ?", (cutoff,))
+        await self._exec("DELETE FROM sent WHERE sent_at < ?", (cutoff,))
+        await self._exec("DELETE FROM uptime WHERE last_seen < ?", (cutoff,))
+        await self._exec("DELETE FROM invites WHERE used_by IS NOT NULL AND used_at < ?", (cutoff,))
+        return cur.rowcount
