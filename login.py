@@ -73,20 +73,22 @@ async def login() -> int:
             return 1
 
         print(f"\nКод отправлен {where_code_sent(sent)}.")
-        print("Если код не пришёл за 2 минуты — просто нажмите Enter, не вводя ничего: попробую отправить "
-              "другим способом (SMS или звонок).\n")
+        print("Иногда код приходит на почту, привязанную к аккаунту, — проверьте и её (в том числе «Спам»).")
+        print("Если код не пришёл за 2 минуты — нажмите Enter, не вводя ничего: попрошу Telegram отправить "
+              "его ещё раз.\n")
 
         for _ in range(5):
             code = input("Код из Telegram: ").strip().replace(" ", "").replace("-", "")
             if not code:
                 try:
-                    sent = await client.send_code_request(phone, force_sms=True)
+                    sent = await client.send_code_request(phone)   # повторная отправка
                     print(f"Отправил ещё раз: {where_code_sent(sent)}.")
                 except FloodWaitError as e:
                     print(f"Слишком много попыток, Telegram просит подождать {e.seconds} с.")
                     return 1
-                except Exception as e:
-                    print(f"Не удалось отправить другим способом ({type(e).__name__}). Ждите код в Telegram.")
+                except Exception:
+                    print("Другим способом Telegram код не отправляет. Прежний код всё ещё действует — "
+                          "проверьте чат «Telegram» и почту (в том числе «Спам»).")
                 continue
             try:
                 await client.sign_in(phone, code)
