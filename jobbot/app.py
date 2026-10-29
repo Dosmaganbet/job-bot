@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import sqlite3
 
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
@@ -17,7 +18,7 @@ from .bot.common import UserMiddleware
 from .bot.keyboards import link_button
 from .config import Settings
 from .db import Database, now
-from .reader import Reader
+from .reader import Reader, UnavailableReader
 from .sender import Outgoing, Sender
 from .service import VacancyService
 
@@ -91,7 +92,15 @@ async def run(settings: Settings) -> None:
 
     sender = Sender(send, on_blocked)
     service = VacancyService(db, sender, settings.admin_id, settings.lookback_days, settings.max_backlog)
-    reader = Reader(settings, db, service)
+    try:
+        reader = Reader(settings, db, service)
+    except sqlite3.DatabaseError:
+        status = "файл сессии повреждён — нужен повторный вход (login.bat)"
+        log.error("Файл сессии читателя %s.session повреждён. Войдите заново: login.bat "
+                  "(на сервере: sudo docker compose run --rm bot python login.py)", settings.session_path.name)
+        reader = UnavailableReader(status)
+        service.notify_admin("Файл сессии читателя повреждён, вакансии из групп не читаются. "
+                             "Войдите заново: login.bat (на сервере: sudo docker compose run --rm bot python login.py)")
     dp = build_dispatcher(db=db, settings=settings, service=service, reader=reader, sender=sender)
 
     delay = 5

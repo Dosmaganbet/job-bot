@@ -29,7 +29,7 @@ class FakeClient:
 
 
 async def test_qr_login_refreshes_until_scanned(tmp_path, monkeypatch, capsys):
-    monkeypatch.setattr(login.webbrowser, "open", lambda url: None)
+    monkeypatch.setattr(login.webbrowser, "open", lambda url: True)
     qr = FakeQR(fail_times=2)
     assert await login.login_qr(FakeClient(qr), tmp_path)
     assert qr.recreated == 2

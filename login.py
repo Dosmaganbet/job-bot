@@ -72,8 +72,7 @@ def show_qr(url: str, svg_path: Path, first: bool) -> None:
     print()
     qr.print_ascii(invert=True)
     qrcode.make(url, image_factory=SvgPathImage, border=2).save(str(svg_path))
-    if first:
-        webbrowser.open(svg_path.resolve().as_uri())
+    if first and webbrowser.open(svg_path.resolve().as_uri()):
         print("Этот же QR-код открыт в браузере. Если он там устарел — обновите страницу (F5).")
 
 
