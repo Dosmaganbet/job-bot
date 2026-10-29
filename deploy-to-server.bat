@@ -7,8 +7,8 @@ echo ============================================
 echo.
 where ssh >nul 2>nul
 if errorlevel 1 goto nossh
-where tar >nul 2>nul
-if errorlevel 1 goto notar
+set "TAR=%SystemRoot%\System32\tar.exe"
+if not exist "%TAR%" goto notar
 if not exist .env goto noenv
 if not exist "%USERPROFILE%\.ssh\id_ed25519" goto nokey
 
@@ -19,8 +19,9 @@ set "NEWIP="
 set /p "NEWIP=IP-адрес сервера: "
 if defined NEWIP set "IP=%NEWIP%"
 if not defined IP goto noip
+set "IP=%IP: =%"
 set "HOST=ubuntu@%IP%"
-set "SSHOPT=-o StrictHostKeyChecking=accept-new -o ConnectTimeout=20"
+set "SSHOPT=-o StrictHostKeyChecking=accept-new -o ConnectTimeout=20 -o ServerAliveInterval=30"
 
 echo.
 echo [1/5] Проверяю подключение к серверу...
@@ -45,8 +46,8 @@ timeout /t 3 /nobreak >nul
 echo [4/5] Упаковываю и отправляю...
 set "ARCH=%TEMP%\job-bot.tgz"
 if exist "%ARCH%" del "%ARCH%"
-if "%MODE%"=="first" tar -czf "%ARCH%" --exclude=.venv --exclude=logs --exclude=__pycache__ --exclude=.pytest_cache --exclude=.git --exclude=server_ip.txt --exclude=MOVED_TO_SERVER .
-if "%MODE%"=="update" tar -czf "%ARCH%" --exclude=.venv --exclude=logs --exclude=__pycache__ --exclude=.pytest_cache --exclude=.git --exclude=data --exclude=.env .
+if "%MODE%"=="first" "%TAR%" -czf "%ARCH%" --exclude=.venv --exclude=logs --exclude=__pycache__ --exclude=.pytest_cache --exclude=.git --exclude=server_ip.txt --exclude=MOVED_TO_SERVER .
+if "%MODE%"=="update" "%TAR%" -czf "%ARCH%" --exclude=.venv --exclude=logs --exclude=__pycache__ --exclude=.pytest_cache --exclude=.git --exclude=data --exclude=.env .
 if errorlevel 1 goto fail
 scp %SSHOPT% "%ARCH%" %HOST%:job-bot.tgz
 set "ERR=%errorlevel%"
