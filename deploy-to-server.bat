@@ -44,10 +44,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\stop-laptop-bot.ps1
 timeout /t 3 /nobreak >nul
 
 echo [4/5] Упаковываю и отправляю...
-set "ARCH=%TEMP%\job-bot.tgz"
+set "ARCH=job-bot-upload.tgz"
 if exist "%ARCH%" del "%ARCH%"
-if "%MODE%"=="first" "%TAR%" -czf "%ARCH%" --exclude=.venv --exclude=logs --exclude=__pycache__ --exclude=.pytest_cache --exclude=.git --exclude=server_ip.txt --exclude=MOVED_TO_SERVER .
-if "%MODE%"=="update" "%TAR%" -czf "%ARCH%" --exclude=.venv --exclude=logs --exclude=__pycache__ --exclude=.pytest_cache --exclude=.git --exclude=data --exclude=.env .
+if "%MODE%"=="first" "%TAR%" -czf "%ARCH%" --exclude=.venv --exclude=logs --exclude=__pycache__ --exclude=.pytest_cache --exclude=.git --exclude=server_ip.txt --exclude=MOVED_TO_SERVER --exclude=job-bot-upload.tgz .
+if "%MODE%"=="update" "%TAR%" -czf "%ARCH%" --exclude=.venv --exclude=logs --exclude=__pycache__ --exclude=.pytest_cache --exclude=.git --exclude=data --exclude=.env --exclude=job-bot-upload.tgz .
 if errorlevel 1 goto fail
 scp %SSHOPT% "%ARCH%" %HOST%:job-bot.tgz
 set "ERR=%errorlevel%"
@@ -56,10 +56,12 @@ if not "%ERR%"=="0" goto fail
 
 echo [5/5] Устанавливаю и запускаю на сервере - первый раз это 3-10 минут...
 ssh %SSHOPT% %HOST% "mkdir -p ~/job-bot && tar --warning=no-unknown-keyword -xzf ~/job-bot.tgz -C ~/job-bot && rm ~/job-bot.tgz && sed -i 's/\r$//' ~/job-bot/scripts/server-install.sh && bash ~/job-bot/scripts/server-install.sh"
-if errorlevel 1 goto fail
+set "ERR=%errorlevel%"
+if not "%ERR%"=="0" if not "%ERR%"=="3" goto fail
 
 rem Защита: чтобы бот случайно не запустился сразу в двух местах
 >data\MOVED_TO_SERVER echo Бот перенесён на сервер %IP%. Удалите этот файл, только если снова хотите запускать бота на ноутбуке.
+if "%ERR%"=="3" goto notelegram
 
 echo.
 echo ============================================
@@ -71,6 +73,13 @@ echo ============================================
 echo Если добавляли start.bat в автозапуск - уберите ярлык: Win+R, shell:startup
 pause
 exit /b 0
+
+:notelegram
+echo.
+echo Бот установлен на сервер, но пока не подключился к Telegram - смотрите строки выше.
+echo Сделайте скриншот этого окна и пришлите его. Сервер будет пробовать подключиться сам.
+pause
+exit /b 1
 
 :nossh
 echo Не найдена программа ssh.

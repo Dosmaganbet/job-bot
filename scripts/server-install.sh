@@ -5,15 +5,15 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-echo "=== 1/4 Docker ==="
+echo "=== 1/5 Docker ==="
 if ! command -v docker >/dev/null 2>&1; then
     curl -fsSL https://get.docker.com | sudo sh
 fi
 sudo usermod -aG docker "${USER:-$(id -un)}" 2>/dev/null || true
 
-echo "=== 2/4 Проверка файлов ==="
+echo "=== 2/5 Проверка файлов ==="
 if [ ! -f .env ]; then
-    echo "Нет файла .env — скопируйте его с ноутбука (инструкция: docs/server-oracle.md, шаг 8)"
+    echo "Нет файла .env — запустите на ноутбуке deploy-to-server.bat (инструкция: docs/server-oracle.md, шаг 4)"
     exit 1
 fi
 # .env мог быть сохранён Блокнотом Windows: убираем BOM и символы \r в концах строк
@@ -24,15 +24,34 @@ sudo chown -R 1000:1000 data logs
 sudo chmod 600 .env
 sudo find data -type f -exec chmod 600 {} +
 
-echo "=== 3/4 Сборка и запуск ==="
-sudo docker compose up -d --build
+echo "=== 3/5 Сборка и запуск ==="
+# --force-recreate: всегда свежий запуск, чтобы проверка ниже смотрела лог именно этого запуска
+sudo docker compose up -d --build --force-recreate
 
-echo "=== 4/4 Состояние ==="
+echo "=== 4/5 Состояние ==="
 sudo docker compose ps
-if [ ! -f data/reader.session ]; then
-    echo
-    echo "Нет data/reader.session — читатель не сможет войти. Либо скопируйте файл с ноутбука,"
-    echo "либо войдите здесь:  cd ~/job-bot && sudo docker compose run --rm bot python login.py"
+
+echo "=== 5/5 Проверяю, что бот подключился к Telegram (до 90 секунд) ==="
+bot_ok=""; reader_ok=""
+for _ in $(seq 1 45); do
+    logs="$(sudo docker compose logs --no-color bot 2>/dev/null || true)"
+    grep -q "Бот @.* запущен" <<<"$logs" && bot_ok=1
+    grep -q "Читатель вошёл в Telegram" <<<"$logs" && reader_ok=1
+    [ -n "$bot_ok" ] && [ -n "$reader_ok" ] && break
+    sleep 2
+done
+echo
+if [ -z "$bot_ok" ]; then
+    echo "ОШИБКА: бот не подключился к Telegram. Последние строки лога:"
+    sudo docker compose logs --no-color --tail 25 bot || true
+    exit 3
+fi
+echo "Бот подключился к Telegram ✅"
+if [ -n "$reader_ok" ]; then
+    echo "Читатель вошёл в Telegram ✅"
+else
+    echo "ВНИМАНИЕ: читатель не вошёл в Telegram — бот работает, но вакансии из групп не читаются."
+    echo "Войти заново:  cd ~/job-bot && sudo docker compose stop && sudo docker compose run --rm bot python login.py && sudo docker compose start"
 fi
 echo
 echo "Готово. Логи: cd ~/job-bot && sudo docker compose logs -f   (выход: Ctrl+C)"

@@ -270,6 +270,12 @@ async def recent_cb(call: CallbackQuery, me: User, db: Database, service: Vacanc
     await send_recent(call.message, me, db, service)
 
 
+@router.message(F.text.lower().strip(" !.").in_({"да", "ага", "показать", "покажи", "yes"}))
+async def recent_yes(message: Message, state: FSMContext, me: User, db: Database, service: VacancyService) -> None:
+    await state.clear()
+    await send_recent(message, me, db, service)
+
+
 @router.message(F.text)
 async def unknown(message: Message, me: User, settings: Settings) -> None:
     await show_menu(message, me, settings, "Не понял 🙂 Выберите действие в меню внизу или нажмите «❓ Помощь».")

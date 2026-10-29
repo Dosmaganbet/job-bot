@@ -48,11 +48,20 @@ async def admin_menu(message: Message, state: FSMContext) -> None:
 
 
 # ---------- группы-источники ----------
+async def _sync_now(reader: Reader) -> None:
+    try:
+        await reader.sync_all(backlog=True)
+    except Exception:
+        log.exception("Не удалось подтянуть вакансии после добавления группы")
+        reader.alert("sync-after-add", "Не удалось сразу подтянуть вакансии новой группы — "
+                                       "попробую ещё раз при плановой проверке (раз в 5 минут).")
+
+
 async def add_source(reader: Reader, db: Database, info: ChatInfo) -> str:
     created = await db.add_source(info.chat_id, info.title, info.username)
     await reader.reload_sources()
     # сразу подтянуть вакансии новой группы за последние дни
-    task = asyncio.create_task(reader.sync_all(backlog=True))
+    task = asyncio.create_task(_sync_now(reader))
     _tasks.add(task)
     task.add_done_callback(_tasks.discard)
     return (f"✅ Группа «{escape(info.title)}» добавлена. Подтягиваю вакансии за последние дни…"

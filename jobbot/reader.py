@@ -63,6 +63,9 @@ class UnavailableReader:
     async def stop(self) -> None:
         return None
 
+    def alert(self, key: str, text: str) -> None:
+        return None
+
     async def reload_sources(self) -> None:
         return None
 
