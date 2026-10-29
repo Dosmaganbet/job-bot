@@ -175,6 +175,10 @@ async def test_menu_buttons(h):
     out = await h.say(FRIEND, kb.BTN_RECENT)
     assert "новых подходящих вакансий нет" in out[0]
 
+    # ответ «Да» на вопрос «Показать, что уже нашлось?» тоже понимается
+    out = await h.say(FRIEND, "Да!")
+    assert "новых подходящих вакансий нет" in out[0]
+
     out = await h.say(FRIEND, kb.BTN_HELP)
     assert "Звёздочка" in out[0]
 
