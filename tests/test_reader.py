@@ -126,3 +126,14 @@ async def test_live_edit(db, service, outbox, tmp_path):
     await reader._on_edit(FakeEvent(GROUP, FakeMsg(10, ago(seconds=5), "Инженер SOC")))
     await service.sender.join()
     assert len(outbox.to(USER)) == 1
+
+
+async def test_unavailable_reader_gives_clear_errors():
+    import pytest
+    from jobbot.reader import ReaderError, UnavailableReader
+
+    r = UnavailableReader("файл сессии повреждён")
+    await r.run()
+    assert await r.sync_all(backlog=True) == 0
+    with pytest.raises(ReaderError, match="повреждён"):
+        await r.my_groups()

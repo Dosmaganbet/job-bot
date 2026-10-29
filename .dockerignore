@@ -13,3 +13,4 @@ tests
 *.bat
 *.vbs
 scripts
+*.ps1

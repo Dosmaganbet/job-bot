@@ -47,6 +47,35 @@ class ReaderError(Exception):
     """Понятная ошибка для админа (например, «аккаунт не состоит в группе»)."""
 
 
+class UnavailableReader:
+    """Заглушка вместо читателя, если его нельзя запустить (например, файл сессии повреждён).
+    Бот при этом продолжает работать: меню, фильтры, админка."""
+
+    available = False
+
+    def __init__(self, status: str):
+        self.status = status
+        self.source_ids: set[int] = set()
+
+    async def run(self) -> None:
+        return None
+
+    async def stop(self) -> None:
+        return None
+
+    async def reload_sources(self) -> None:
+        return None
+
+    async def sync_all(self, backlog: bool) -> int:
+        return 0
+
+    async def resolve(self, link: str):
+        raise ReaderError(f"Читатель сейчас недоступен: {self.status}")
+
+    async def my_groups(self, limit: int = 300):
+        raise ReaderError(f"Читатель сейчас недоступен: {self.status}")
+
+
 @dataclass
 class ChatInfo:
     chat_id: int
