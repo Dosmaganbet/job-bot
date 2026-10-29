@@ -86,7 +86,11 @@ class Sender:
                     await self._on_blocked(item.chat_id)
                 return False
             except TelegramBadRequest as e:
-                log.error("Telegram отклонил сообщение для %s: %s", item.chat_id, e)
+                if "chat not found" in str(e).lower():
+                    log.error("Не могу написать пользователю %s: он ещё ни разу не нажал Start в боте "
+                              "(или ADMIN_ID в .env указан неверно)", item.chat_id)
+                else:
+                    log.error("Telegram отклонил сообщение для %s: %s", item.chat_id, e)
                 return False
             except (TelegramNetworkError, TelegramServerError, OSError) as e:
                 log.warning("Ошибка сети при отправке (попытка %s): %s", attempt, e)
