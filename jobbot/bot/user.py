@@ -57,6 +57,7 @@ ABOUT_ASK = ("<b>Коротко о себе</b> — это нужно для ч�
              "основы Python, работал с Kali и Splunk на занятиях. Русский, казахский, английский B1.</i>")
 DRAFTS_PER_DAY = 20
 _drafts: dict[int, tuple[str, int]] = {}
+_full_notified = -1e9
 
 ASK = {
     INCLUDE: ("<b>Шаг 1 из 3. Что искать?</b>\nНапишите слова через запятую. Вакансия подойдёт, "
@@ -95,8 +96,11 @@ async def open_register(message: Message, db: Database, state: FSMContext, setti
     """Открытый режим (ACCESS_MODE=open): любой может пользоваться ботом без кода."""
     if await db.count_users() >= settings.max_users:
         await message.answer("😕 Сейчас мест нет: бот достиг лимита пользователей. Попробуйте позже.")
-        service.notify_admin(f"Достигнут лимит пользователей ({settings.max_users}). "
-                             "Увеличьте MAX_USERS в .env, если нужно больше.")
+        global _full_notified
+        if time.monotonic() - _full_notified > 3600:
+            _full_notified = time.monotonic()
+            service.notify_admin(f"Достигнут лимит пользователей ({settings.max_users}). "
+                                 "Увеличьте MAX_USERS в .env, если нужно больше.")
         return
     await db.add_user(message.from_user.id, message.from_user.full_name)
     await message.answer("👋 Здравствуйте! Я присылаю вакансии из Telegram-групп сразу, как они выходят, "
@@ -124,6 +128,8 @@ async def gate_start(message: Message, db: Database, state: FSMContext, settings
 @gate.message(F.text.regexp(r"^\s*[0-9A-Fa-f]{8}\s*$"))
 async def gate_code(message: Message, db: Database, state: FSMContext, settings: Settings,
                     service: VacancyService) -> None:
+    if settings.access_mode == "open":
+        return await open_register(message, db, state, settings, service)
     await try_code(message, message.text, db, state, settings, service)
 
 

@@ -161,7 +161,7 @@ class LLM:
                 body["reasoning_effort"] = "low"   # меньше «размышлений» — быстрее и дешевле по лимитам
         return body
 
-    async def complete(self, system: str, user: str, max_tokens: int = 900, json_mode: bool = True) -> str:
+    async def complete(self, system: str, user: str, max_tokens: int = 1200, json_mode: bool = True) -> str:
         if not self.providers:
             raise AIUnavailable("AI не настроен")
         messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
@@ -177,7 +177,8 @@ class LLM:
 
     async def _try(self, p: Provider, messages, max_tokens, json_mode) -> str | None:
         simple = False
-        for attempt in range(3):
+        boosted = False
+        for attempt in range(4):
             async with p.lock:   # очередь: запросы к одному сервису не чаще min_interval
                 wait = p.next_at - time.monotonic()
                 if wait > 0:
@@ -191,7 +192,7 @@ class LLM:
                 status, body, headers = await self.transport(
                     "POST", f"{p.base_url}/chat/completions",
                     {"Authorization": f"Bearer {p.api_key}", "Content-Type": "application/json"},
-                    self._payload(p, messages, max_tokens, json_mode, simple))
+                    self._payload(p, messages, max_tokens * (2 if boosted else 1), json_mode, simple))
             except _AuthError as e:
                 self._auth_failed(p, e.status)
                 return None
@@ -202,16 +203,21 @@ class LLM:
 
             if status == 200:
                 try:
-                    msg = json.loads(body)["choices"][0]["message"]
-                    text = msg.get("content") or ""
+                    choice = json.loads(body)["choices"][0]
+                    text = choice["message"].get("content") or ""
+                    finish = choice.get("finish_reason") or ""
                 except (ValueError, KeyError, IndexError, TypeError):
-                    text = ""
-                if text.strip():
+                    text, finish = "", ""
+                cut = finish == "length"
+                if text.strip() and not (cut and json_mode):
                     return text
-                if not simple:
-                    simple = True     # пустой ответ — попробуем без дополнительных параметров
+                if not boosted:
+                    boosted = True    # модель «думала» слишком долго и не успела ответить — даём больше места
                     continue
-                return None
+                if not simple:
+                    simple = True     # всё ещё пусто — попробуем без дополнительных параметров
+                    continue
+                return text if text.strip() else None
             low = body.lower()
             if status == 429:
                 wait = _retry_after(headers, low)
@@ -406,7 +412,7 @@ class SmartAI:
                 parts.append(line)
         else:
             parts.append("ПРОФИЛЕЙ НЕТ: верни \"scores\": {}")
-        raw = await self.llm.complete(ANALYZE_SYSTEM, "\n".join(parts), max_tokens=700 + 60 * len(profiles))
+        raw = await self.llm.complete(ANALYZE_SYSTEM, "\n".join(parts), max_tokens=1400 + 80 * len(profiles))
         try:
             d = parse_json(raw)
         except ValueError as e:
@@ -452,7 +458,7 @@ class SmartAI:
             lines.append(f"НЕ интересно: {'; '.join(ctx.dislikes)[:300]}")
         for i, text in items:
             lines.append(f"\n### {i}\n{text[:700]}")
-        raw = await self.llm.complete(system, "\n".join(lines), max_tokens=120 + 60 * len(items))
+        raw = await self.llm.complete(system, "\n".join(lines), max_tokens=700 + 80 * len(items))
         try:
             d = parse_json(raw)
         except ValueError as e:
@@ -483,7 +489,7 @@ class SmartAI:
 и английском (как пишут в вакансиях: «стажировка», «intern», «тәжірибе»). Формы слова бот найдёт сам
 («стажировка» найдёт «стажировки»), поэтому пиши по одной форме. Не делай include слишком широким
 (не пиши «работа», «вакансия»). Для города добавь и вариант «удаленно»/«remote», если человек не против удалёнки."""
-        raw = await self.llm.complete(system, profile[:1500], max_tokens=600)
+        raw = await self.llm.complete(system, profile[:1500], max_tokens=1200)
         try:
             d = parse_json(raw)
         except ValueError as e:
@@ -507,7 +513,7 @@ class SmartAI:
 В конце — готовность созвониться и, если уместно, что резюме пришлёт. Без подписи «С уважением» и без
 квадратных скобок-заглушек. Ответь только текстом отклика."""
         user = f"ВАКАНСИЯ:\n{vacancy[:MAX_VACANCY_CHARS]}\n\nО СЕБЕ ({name}):\n{about[:1200]}"
-        text = await self.llm.complete(system, user, max_tokens=600, json_mode=False)
+        text = await self.llm.complete(system, user, max_tokens=1500, json_mode=False)
         text = re.sub(r"^```\w*|```$", "", text.strip()).strip()
         if not text:
             raise AIUnavailable("пустой ответ")
