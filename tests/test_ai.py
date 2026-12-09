@@ -134,3 +134,12 @@ async def test_make_filter_and_draft():
     f = await ai.make_filter("я студент ищу стажировку")
     assert f["include"] == ["soc", "стажировка"] and f["required"] == ["астана", "remote"]
     assert await ai.draft_reply("вакансия", "о себе", "Досхан") == "Здравствуйте! Хочу откликнуться."
+
+
+async def test_cut_off_answer_retried_with_more_room():
+    cut = 200, json.dumps({"choices": [{"message": {"content": '{"a": '}, "finish_reason": "length"}]}), {}
+    http = FakeHTTP({("groq", "models"): [models("openai/gpt-oss-120b")], ("groq", "chat"): [cut, chat('{"a": 1}')]})
+    llm = LLM(providers()[:1], transport=http)
+    assert await llm.complete("s", "u", max_tokens=100) == '{"a": 1}'
+    sent = [c[2]["max_tokens"] for c in http.calls if c[1] == "chat"]
+    assert sent == [100, 200]
