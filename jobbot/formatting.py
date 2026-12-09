@@ -4,8 +4,13 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from html import escape
 
+from typing import TYPE_CHECKING
+
 from .db import Source, StoredMessage
 from .filters import UserFilter, match
+
+if TYPE_CHECKING:
+    from .ai import Analysis
 
 MAX_TEXT = 3000  # лимит Telegram — 4096 символов вместе с разметкой
 
@@ -50,12 +55,40 @@ def format_date(ts: int, tz=None) -> str:
     return dt.strftime("%d.%m.%Y %H:%M")
 
 
-def render_vacancy(m: StoredMessage, source: Source | None, flt: UserFilter) -> tuple[str, str | None]:
+def ai_lines(info: "Analysis | None", score: tuple[int, str] | None) -> list[str]:
+    """Строки от AI над текстом вакансии: суть, теги, оценка, контакт, предупреждение о мошенничестве."""
+    if info is None:
+        return []
+    lines = []
+    if info.scam:
+        why = f" — {escape(info.scam_reason)}" if info.scam_reason else ""
+        lines.append(f"⚠️ <b>Осторожно, похоже на мошенничество</b>{why}. "
+                     "Не платите заранее и не передавайте данные карты.")
+    if info.summary:
+        lines.append(f"🤖 {escape(info.summary)}")
+    tags = [escape(t) for t in info.tags()]
+    if info.salary:
+        tags.append(f"💰 {escape(info.salary)}")
+    if tags:
+        lines.append("🏷 " + " · ".join(tags))
+    if score is not None:
+        sc, why = score
+        lines.append(f"🎯 Подходит на {sc}/10" + (f" — {escape(why)}" if why else ""))
+    if info.contact:
+        lines.append(f"✉️ Отклик: {escape(info.contact)}")
+    return lines
+
+
+def render_vacancy(m: StoredMessage, source: Source | None, flt: UserFilter,
+                   info: "Analysis | None" = None, score: tuple[int, str] | None = None) -> tuple[str, str | None]:
     """Возвращает (HTML-текст сообщения, ссылка на оригинал или None)."""
     text = truncate(m.text)
     res = match(text, flt)  # пересчитываем места на сокращённом тексте
     title = escape(source.title if source else "Группа")
     header = f"📌 <b>{title}</b> · {format_date(m.date)}"
+    extra = ai_lines(info, score)
+    if extra:
+        header += "\n" + "\n".join(extra)
     body = highlight(text, res.spans)
     username = source.username if source else None
     link = message_link(m.chat_id, m.message_id, username)

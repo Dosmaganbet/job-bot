@@ -5,13 +5,17 @@
 * «Исключить» — одно совпадение, и вакансия отбрасывается;
 * «Обязательно» — если список не пуст, нужно хотя бы одно совпадение.
 
-Слово ищется целиком (SOC не найдётся внутри «social»). Звёздочка в конце —
-поиск по началу слова: «аналитик*» находит «аналитика», «аналитиком».
+Слово ищется целиком (SOC не найдётся внутри «social»), но формы слова бот
+понимает сам: «стажировка» найдёт «стажировки», «стажировку»; «Астана» — «Астанада»;
+«developer» — «developers». Звёздочка в конце — поиск по любому началу слова:
+«аналитик*» найдёт и «аналитический». Слово в кавычках ищется ровно так, как
+написано: "аналитик" не найдёт «аналитика».
 Можно писать фразы из нескольких слов: «информационная безопасность».
 Регистр не важен, ё = е.
 """
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 
 from .textutil import Token, norm_word, tokenize
@@ -23,11 +27,60 @@ KINDS = (INCLUDE, EXCLUDE, REQUIRED)
 
 MAX_WORD_LEN = 60
 
+# ---------- формы слова ----------
+CYRILLIC_RE = re.compile(r"[а-яёәғқңөұүһі]")
+# Окончания, которые отрезаем, чтобы получить основу (русский; казахские окончания
+# добавляются к целому слову, поэтому их отрезать не нужно).
+RU_ENDINGS = sorted({
+    "ями", "ами", "ого", "его", "ому", "ему", "ыми", "ими", "иях", "иям", "ией",
+    "ах", "ях", "ов", "ев", "ей", "ой", "ий", "ый", "ая", "яя", "ое", "ее", "ые", "ие",
+    "ом", "ем", "ам", "ям", "ию", "ия", "ую", "юю",
+    "а", "я", "о", "е", "ы", "и", "у", "ю", "ь", "й",
+}, key=len, reverse=True)
+MIN_STEM = 4          # основа короче не бывает (иначе «сок» нашёл бы «сокол»)
+MAX_SUFFIX = 5        # сколько букв может быть после основы («астан» + «адағы»)
+LATIN_SUFFIXES = ("", "s", "es")
+
+
+def stem(word: str) -> str:
+    for end in RU_ENDINGS:
+        if word.endswith(end) and len(word) - len(end) >= MIN_STEM:
+            return word[: -len(end)]
+    return word
+
 
 @dataclass(frozen=True)
 class Part:
     text: str
-    prefix: bool
+    prefix: bool          # звёздочка: любое продолжение
+    auto: str = ""        # основа для поиска форм слова («» — только точное совпадение)
+    latin: bool = False   # английское слово: допускаем -s, -es
+
+    def hits(self, tok: str) -> bool:
+        if self.prefix:
+            return tok.startswith(self.text)
+        if tok == self.text:
+            return True
+        if self.latin:
+            return any(tok == self.text + s for s in LATIN_SUFFIXES)
+        if self.auto:
+            return tok.startswith(self.auto) and len(tok) - len(self.auto) <= MAX_SUFFIX
+        return False
+
+
+def _make_part(text: str, star: bool, exact: bool) -> Part:
+    if star or exact:
+        return Part(text, star)
+    if CYRILLIC_RE.search(text):
+        if len(text) >= MIN_STEM:
+            return Part(text, False, auto=stem(text))
+        return Part(text, False)
+    if len(text) >= 3 and text.isalpha():
+        return Part(text, False, latin=True)
+    return Part(text, False)
+
+
+QUOTES = "\"'«»“”„"
 
 
 @dataclass(frozen=True)
@@ -38,12 +91,16 @@ class Keyword:
     @classmethod
     def parse(cls, raw: str) -> "Keyword | None":
         """Разбирает слово/фразу пользователя. Возвращает None, если в ней нет букв или цифр."""
+        s = raw.strip()
+        exact = len(s) >= 2 and s[0] in QUOTES and s[-1] in QUOTES
+        if exact:
+            s = s.strip(QUOTES)
         parts: list[Part] = []
-        for chunk in raw.split():
+        for chunk in s.split():
             star = chunk.endswith("*")
             toks = tokenize(chunk.rstrip("*"))
             for i, t in enumerate(toks):
-                parts.append(Part(t.norm, star and i == len(toks) - 1))
+                parts.append(_make_part(t.norm, star and i == len(toks) - 1, exact))
         if not parts:
             return None
         return cls(raw, tuple(parts))
@@ -53,18 +110,16 @@ class Keyword:
         n = len(self.parts)
         spans = []
         for i in range(len(tokens) - n + 1):
-            ok = True
-            for part, tok in zip(self.parts, tokens[i:i + n]):
-                if part.prefix:
-                    if not tok.norm.startswith(part.text):
-                        ok = False
-                        break
-                elif tok.norm != part.text:
-                    ok = False
-                    break
-            if ok:
+            if all(part.hits(tok.norm) for part, tok in zip(self.parts, tokens[i:i + n])):
                 spans.append((tokens[i].start, tokens[i + n - 1].end))
         return spans
+
+
+def _norm_input(raw: str) -> str:
+    w = " ".join(norm_word(raw).split())
+    for q in "«»“”„":
+        w = w.replace(q, '"')
+    return w
 
 
 def clean_words(text: str) -> tuple[list[str], list[str]]:
@@ -75,7 +130,7 @@ def clean_words(text: str) -> tuple[list[str], list[str]]:
     good, bad = [], []
     seen = set()
     for raw in text.replace(";", ",").replace("\n", ",").split(","):
-        w = " ".join(norm_word(raw).split())
+        w = _norm_input(raw)
         if not w:
             continue
         kw = Keyword.parse(w)
