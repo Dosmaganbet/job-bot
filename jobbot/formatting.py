@@ -85,12 +85,14 @@ def render_vacancy(m: StoredMessage, source: Source | None, flt: UserFilter,
     text = truncate(m.text)
     res = match(text, flt)  # пересчитываем места на сокращённом тексте
     title = escape(source.title if source else "Группа")
-    header = f"📌 <b>{title}</b> · {format_date(m.date)}"
+    username = source.username if source else None
+    link = message_link(m.chat_id, m.message_id, username)
+    group = f'<a href="https://t.me/{username}">{title}</a>' if username else title
+    post = f' · <a href="{link}">пост</a>' if link else ""
+    header = f"📌 <b>{group}</b>{post} · {format_date(m.date)}"
     extra = ai_lines(info, score)
     if extra:
         header += "\n" + "\n".join(extra)
     body = highlight(text, res.spans)
-    username = source.username if source else None
-    link = message_link(m.chat_id, m.message_id, username)
     note = "\n\n🔒 <i>Оригинал откроется только у участников группы</i>" if link and not username else ""
     return f"{header}\n\n{body}{note}", link
