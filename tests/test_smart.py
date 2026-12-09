@@ -174,3 +174,13 @@ async def test_recent_uses_batch_scores(db, ai_service, outbox, fake_ai):
     assert fake_ai.batch_calls == 2                        # 12 вакансий — 2 запроса, а не 12
     assert n == 9                                          # 3 «бухгалтера» отсеяны
     assert all("бухгалтер" not in i.text for i in outbox.to(AI_USER))
+
+
+async def test_score_shown_even_if_analysis_fails(db, ai_service, outbox, fake_ai):
+    await setup(db)
+    m = await ai_service.ingest(Incoming(GROUP_A, 1, now(), "SOC аналитик стажёр"))
+    users = await db.active_users()
+    await db.put_score(AI_USER, m.text_hash, users[AI_USER].profile_ver, 7, "подходит")
+    fake_ai.down = True
+    info = await ai_service.ai_info(m, {AI_USER: users[AI_USER]})
+    assert info is not None and info.scores[AI_USER] == (7, "подходит")

@@ -412,11 +412,16 @@ class SmartAI:
                 parts.append(line)
         else:
             parts.append("ПРОФИЛЕЙ НЕТ: верни \"scores\": {}")
-        raw = await self.llm.complete(ANALYZE_SYSTEM, "\n".join(parts), max_tokens=1400 + 80 * len(profiles))
-        try:
-            d = parse_json(raw)
-        except ValueError as e:
-            raise AIUnavailable(f"AI ответил не JSON: {e}") from None
+        d = None
+        for attempt in range(2):   # модель иногда отвечает кривым JSON — пробуем ещё раз
+            raw = await self.llm.complete(ANALYZE_SYSTEM, "\n".join(parts), max_tokens=1400 + 80 * len(profiles))
+            try:
+                d = parse_json(raw)
+                break
+            except ValueError as e:
+                log.warning("AI ответил не JSON (попытка %s): %s", attempt + 1, e)
+        if d is None:
+            raise AIUnavailable("AI дважды ответил не JSON")
         a = Analysis(
             is_vacancy=_b(d.get("is_vacancy", True)),
             scam=_b(d.get("scam", False)),

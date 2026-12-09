@@ -171,6 +171,8 @@ class VacancyService:
                 for uid, (sc, why) in a.scores.items():
                     await self.db.put_score(uid, m.text_hash, profiled[uid].profile_ver, sc, why)
                     scores[uid] = (sc, why)
+        if info is None and scores:
+            info = Analysis()          # разбор не удался, но оценка есть — всё равно покажем 🎯
         if info is not None:
             info.scores = scores
         return info
