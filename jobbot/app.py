@@ -151,6 +151,7 @@ async def run(settings: Settings) -> None:
         asyncio.create_task(cleanup(db, settings.retention_days), name="cleanup"),
         asyncio.create_task(backup_loop(bot, settings, db), name="backup"),
         asyncio.create_task(healthcheck_loop(settings.healthcheck_url, live.alive), name="healthcheck"),
+        asyncio.create_task(admin.auto_groups_loop(db, reader), name="auto-groups"),
     ]
     sender.put(Outgoing(settings.admin_id, "✅ Бот запущен"))
     try:

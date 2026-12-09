@@ -70,6 +70,38 @@ async def add_source(reader: Reader, db: Database, info: ChatInfo) -> str:
             if created else f"Группа «{escape(info.title)}» уже в списке.")
 
 
+AUTO_KEY = "auto_groups"          # «читать все группы аккаунта, включая новые»
+AUTO_EVERY = 30 * 60               # как часто искать новые группы
+
+
+async def add_many(reader: Reader, db: Database, groups: list[ChatInfo]) -> int:
+    """Добавляет сразу много групп: одна перезагрузка читателя и одна подтяжка вакансий."""
+    added = {s.chat_id for s in await db.list_sources()}
+    new = [g for g in groups if g.chat_id not in added]
+    for g in new:
+        await db.add_source(g.chat_id, g.title, g.username)
+    if new:
+        await reader.reload_sources()
+        task = asyncio.create_task(_sync_now(reader))
+        _tasks.add(task)
+        task.add_done_callback(_tasks.discard)
+    return len(new)
+
+
+async def auto_groups_loop(db: Database, reader: Reader) -> None:
+    """Если включено «Авто», раз в 30 минут добавляет в источники новые группы аккаунта-читателя."""
+    await asyncio.sleep(90)
+    while True:
+        try:
+            if await db.kv_get(AUTO_KEY) == "1" and reader.available:
+                n = await add_many(reader, db, await reader.my_groups())
+                if n:
+                    log.info("Авто: добавлено новых групп-источников: %s", n)
+        except Exception:
+            log.exception("Авто-добавление групп не удалось, попробую позже")
+        await asyncio.sleep(AUTO_EVERY)
+
+
 async def sources_text(db: Database) -> tuple[str, object]:
     sources = await db.list_sources()
     if not sources:
@@ -165,9 +197,37 @@ async def mygroups_page(page: int, db: Database) -> tuple[str, object]:
         nav.append(("➡️", f"mgp:{page + 1}"))
     if nav:
         rows.append(nav)
+    auto = await db.kv_get(AUTO_KEY) == "1"
+    rows.append([("✅ Добавить все", f"mg:all:{page}"),
+                 (("🔄 Авто: ВКЛ" if auto else "🔄 Авто: выкл"), f"mg:auto:{page}")])
     text = (f"<b>Ваши группы и каналы</b> (стр. {page + 1}/{pages}, всего {total}).\n"
-            "➕ — добавить в источники, ✅ — уже добавлена (нажмите, чтобы убрать).")
+            "➕ — добавить в источники, ✅ — уже добавлена (нажмите, чтобы убрать).\n"
+            "«Добавить все» — читать все группы сразу. «Авто» — ещё и сам добавлять группы, "
+            "в которые аккаунт вступит потом (проверка раз в 30 минут).")
     return text, kb.inline(rows)
+
+
+@router.callback_query(F.data.startswith("mg:all:"))
+async def cb_add_all(call: CallbackQuery, db: Database, reader: Reader) -> None:
+    page = int(call.data.split(":")[2])
+    if not _groups_cache:
+        return await call.answer("Список устарел, откройте его заново", show_alert=True)
+    n = await add_many(reader, db, _groups_cache)
+    await call.answer(f"Добавлено групп: {n}. Подтягиваю вакансии…" if n else "Все группы уже добавлены")
+    text, markup = await mygroups_page(page, db)
+    await call.message.edit_text(text, reply_markup=markup)
+
+
+@router.callback_query(F.data.startswith("mg:auto:"))
+async def cb_auto(call: CallbackQuery, db: Database, reader: Reader) -> None:
+    page = int(call.data.split(":")[2])
+    on = await db.kv_get(AUTO_KEY) != "1"
+    await db.kv_set(AUTO_KEY, "1" if on else "0")
+    n = await add_many(reader, db, _groups_cache) if on and _groups_cache else 0
+    await call.answer(("Авто включено: читаю все группы аккаунта и новые тоже"
+                       + (f", добавлено сейчас: {n}" if n else "")) if on else "Авто выключено")
+    text, markup = await mygroups_page(page, db)
+    await call.message.edit_text(text, reply_markup=markup)
 
 
 @router.message(Command("mygroups"))

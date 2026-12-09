@@ -307,3 +307,26 @@ async def test_admin_stats_and_backup(ha):
     await ha.say(ADMIN, "/backup")
     from aiogram.methods import SendDocument
     assert any(isinstance(r, SendDocument) for r in ha.session.requests)
+
+
+async def test_add_all_groups_and_auto(h):
+    import asyncio
+    from jobbot.bot import admin
+    await h.say(ADMIN, "/mygroups")
+    await h.press(ADMIN, "mg:all:0")
+    assert {s.chat_id for s in await h.db.list_sources()} == {-100555, -100666}
+    await asyncio.sleep(0)
+    assert h.reader.synced >= 1
+    await h.press(ADMIN, "mg:auto:0")
+    assert await h.db.kv_get(admin.AUTO_KEY) == "1"
+    # новая группа, в которую аккаунт вступил позже, добавится сама
+    h.reader.available = True
+    orig = h.reader.my_groups
+
+    async def more():
+        return (await orig()) + [admin.ChatInfo(-100777, "Новая группа", None)]
+    h.reader.my_groups = more
+    assert await admin.add_many(h.reader, h.db, await h.reader.my_groups()) == 1
+    assert await h.db.get_source(-100777)
+    await h.press(ADMIN, "mg:auto:0")
+    assert await h.db.kv_get(admin.AUTO_KEY) == "0"
