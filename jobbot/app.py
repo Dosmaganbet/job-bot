@@ -13,11 +13,13 @@ from aiogram.exceptions import TelegramNetworkError, TelegramUnauthorizedError
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import BotCommand, BotCommandScopeChat, BotCommandScopeDefault, LinkPreviewOptions
 
+from .ai import SmartAI, build_llm
 from .bot import admin, user
 from .bot.common import UserMiddleware
 from .bot.keyboards import link_button
 from .config import Settings
 from .db import Database, now
+from .maintenance import Liveness, backup_loop, healthcheck_loop
 from .reader import Reader, UnavailableReader
 from .sender import Outgoing, Sender
 from .service import VacancyService
@@ -40,10 +42,12 @@ def build_dispatcher(**deps) -> Dispatcher:
     return dp
 
 
-async def heartbeat(db: Database, started_at: int) -> None:
+async def heartbeat(db: Database, started_at: int, live: Liveness | None = None) -> None:
     while True:
         try:
             await db.heartbeat(started_at)
+            if live:
+                live.touch()
         except Exception:
             log.exception("Не удалось записать отметку «онлайн»")
         await asyncio.sleep(HEARTBEAT_EVERY)
@@ -62,6 +66,7 @@ async def cleanup(db: Database, days: int) -> None:
 
 async def set_commands(bot: Bot, admin_id: int) -> None:
     base = [BotCommand(command="start", description="Начать / меню"),
+            BotCommand(command="profile", description="Мой профиль"),
             BotCommand(command="help", description="Помощь")]
     await bot.set_my_commands(base, scope=BotCommandScopeDefault())
     if admin_id:
@@ -74,6 +79,7 @@ async def set_commands(bot: Bot, admin_id: int) -> None:
                 BotCommand(command="invite", description="Создать приглашение"),
                 BotCommand(command="users", description="Пользователи"),
                 BotCommand(command="stats", description="Статистика"),
+                BotCommand(command="backup", description="Копия базы"),
             ], scope=BotCommandScopeChat(chat_id=admin_id))
 
 
@@ -84,14 +90,28 @@ async def run(settings: Settings) -> None:
         parse_mode=ParseMode.HTML, link_preview=LinkPreviewOptions(is_disabled=True)))
 
     async def send(item: Outgoing) -> None:
-        markup = link_button("🔗 Открыть оригинал", item.link) if item.link else None
+        markup = item.markup or (link_button("🔗 Открыть оригинал", item.link) if item.link else None)
         await bot.send_message(item.chat_id, item.text, reply_markup=markup)
 
     async def on_blocked(uid: int) -> None:
         await db.set_paused(uid, True)
 
     sender = Sender(send, on_blocked)
-    service = VacancyService(db, sender, settings.admin_id, settings.lookback_days, settings.max_backlog)
+    problems: dict[str, float] = {}
+
+    def ai_problem(text: str) -> None:   # не чаще раза в 6 часов на одну проблему
+        import time
+        if time.monotonic() - problems.get(text, -1e9) > 6 * 3600:
+            problems[text] = time.monotonic()
+            service.notify_admin(text)
+
+    ai = SmartAI(build_llm(settings, on_problem=ai_problem)) if settings.ai_configured else None
+    service = VacancyService(db, sender, settings.admin_id, settings.lookback_days, settings.max_backlog,
+                             ai=ai, ai_min_score=settings.ai_min_score)
+    if ai:
+        log.info("AI включён: %s", ", ".join(p.name for p in ai.llm.providers))
+    else:
+        log.info("AI выключен (нет GROQ_API_KEY / GEMINI_API_KEY) — фильтр только по словам")
     try:
         reader = Reader(settings, db, service)
     except sqlite3.DatabaseError:
@@ -123,11 +143,14 @@ async def run(settings: Settings) -> None:
     except TelegramNetworkError:
         log.warning("Не удалось обновить список команд бота — не страшно")
 
+    live = Liveness()
     tasks = [
         asyncio.create_task(sender.run(), name="sender"),
         asyncio.create_task(reader.run(), name="reader"),
-        asyncio.create_task(heartbeat(db, now()), name="heartbeat"),
+        asyncio.create_task(heartbeat(db, now(), live), name="heartbeat"),
         asyncio.create_task(cleanup(db, settings.retention_days), name="cleanup"),
+        asyncio.create_task(backup_loop(bot, settings, db), name="backup"),
+        asyncio.create_task(healthcheck_loop(settings.healthcheck_url, live.alive), name="healthcheck"),
     ]
     sender.put(Outgoing(settings.admin_id, "✅ Бот запущен"))
     try:

@@ -64,12 +64,12 @@ class FakeReader:
 
 
 class Harness:
-    def __init__(self, db, service, sender):
+    def __init__(self, db, service, sender, **settings_kw):
         self.session = FakeSession()
         self.bot = Bot("42:TEST", session=self.session)
         self.db = db
         self.reader = FakeReader()
-        settings = Settings(bot_token="42:TEST", api_id=1, api_hash="h", admin_id=ADMIN)
+        settings = Settings(bot_token="42:TEST", api_id=1, api_hash="h", admin_id=ADMIN, **settings_kw)
         self.dp = build_dispatcher(db=db, settings=settings, service=service, reader=self.reader, sender=sender)
 
     def _user(self, uid):
@@ -221,3 +221,89 @@ async def test_admin_users_and_stats(h):
     assert "Прочитано сообщений" in out[0] and "работает" in out[0]
     out = await h.say(ADMIN, kb.BTN_ADMIN)
     assert "Админка" in out[0]
+
+
+# ---------- AI, профиль, кнопки под вакансией, открытый доступ ----------
+@pytest.fixture
+async def ha(db, ai_service, sender):
+    return Harness(db, ai_service, sender)
+
+
+async def test_profile_onboarding_with_ai(ha):
+    out = await ha.say(ADMIN, "/invite")
+    code = re.search(r"<code>([0-9A-F]{8})</code>", out[0]).group(1)
+    out = await ha.say(FRIEND, f"/start {code}")
+    assert "Опишите обычными словами" in out[1]
+    out = await ha.say(FRIEND, "коротко")
+    assert "чуть подробнее" in out[0]
+    out = await ha.say(FRIEND, "Студент, ищу стажировку SOC в Астане")
+    assert any("Я понял так" in t and "<code>soc</code>" in t for t in out)
+    await ha.press(FRIEND, "prof:ok")
+    u = await ha.db.get_user(FRIEND)
+    assert u.profile == "Ищет: Студент, ищу стажировку SOC в Астане"
+    flt = await ha.db.get_filter(FRIEND)
+    assert flt.include == ["pentest", "soc"] and flt.exclude == ["senior"]
+
+
+async def test_profile_ai_down_falls_back_to_words(ha, fake_ai):
+    await ha.db.add_user(FRIEND, "Друг")
+    await ha.say(FRIEND, "/start")
+    fake_ai.down = True
+    out = await ha.say(FRIEND, "Ищу работу бухгалтером в Алматы")
+    assert any("Шаг 1 из 3" in t for t in out)
+
+
+async def test_profile_menu_and_about(ha):
+    await friend(ha)
+    out = await ha.say(FRIEND, kb.BTN_PROFILE)
+    assert "AI-проверка выключена" in out[0]
+    await ha.press(FRIEND, "about:edit")
+    await ha.say(FRIEND, "3 курс AITU, кибербезопасность, Linux, Python")
+    assert (await ha.db.get_user(FRIEND)).about.startswith("3 курс")
+
+
+async def test_vacancy_buttons(ha, ai_service):
+    from jobbot.db import now
+    from jobbot.service import Incoming
+    await friend(ha)
+    await ha.db.add_source(-100555, "IT Jobs", "itjobs")
+    m = await ai_service.ingest(Incoming(-100555, 7, now(), "SOC аналитик, писать @hr"))
+    await ai_service.deliver([m])
+    await ai_service.sender.join()
+
+    out = await ha.press(FRIEND, "v:s:-100555:7")
+    assert [x.message_id for x in await ha.db.list_saved(FRIEND)] == [7]
+    await ha.say(FRIEND, kb.BTN_SAVED)
+    await ai_service.sender.join()
+
+    await ha.press(FRIEND, "v:n:-100555:7")
+    assert await ha.db.recent_dislikes(FRIEND) == ["SOC аналитик, писать @hr"]
+
+    # черновик: сначала спросит «о себе», потом сам напишет
+    out = await ha.press(FRIEND, "v:d:-100555:7")
+    assert any("Коротко о себе" in t for t in out)
+    out = await ha.say(FRIEND, "Студент AITU, знаю Linux и сети")
+    assert any("Черновик отклика" in t and "Здравствуйте! Я Друг" in t and "@hr" in t for t in out)
+    out = await ha.press(FRIEND, "v:d:-100555:7")
+    assert any("Черновик отклика" in t for t in out)
+
+    out = await ha.press(FRIEND, "v:s:-100555:99999")       # такой вакансии нет
+    assert await ha.db.list_saved(FRIEND) != []
+
+
+async def test_open_access_mode(db, service, sender):
+    h = Harness(db, service, sender, access_mode="open", max_users=2)
+    out = await h.say(STRANGER, "/start")
+    assert "Здравствуйте" in out[0] and "Шаг 1 из 3" in out[1]
+    assert await db.get_user(STRANGER)
+    await db.add_user(77, "Ещё один")
+    out = await h.say(78, "/start")
+    assert "мест нет" in out[0]
+
+
+async def test_admin_stats_and_backup(ha):
+    out = await ha.say(ADMIN, "/stats")
+    assert "AI:</b> тестовый AI" in out[0] and "Последняя копия базы" in out[0]
+    await ha.say(ADMIN, "/backup")
+    from aiogram.methods import SendDocument
+    assert any(isinstance(r, SendDocument) for r in ha.session.requests)

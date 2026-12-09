@@ -25,6 +25,23 @@ class Settings:
     retention_days: int = 30
     data_dir: Path = ROOT / "data"
     log_dir: Path = ROOT / "logs"
+    # ---- AI (необязательно: без ключей бот работает только по словам) ----
+    groq_api_key: str = ""
+    gemini_api_key: str = ""
+    groq_model: str = ""          # пусто — бот сам выберет рабочую модель
+    gemini_model: str = ""
+    ai_min_score: int = 5         # от 0 до 10: ниже — вакансия не присылается тем, у кого есть профиль
+    ai_daily_limit: int = 900     # запросов в день на каждый сервис (запас под бесплатный лимит)
+    # ---- доступ ----
+    access_mode: str = "invite"   # invite — по приглашениям, open — любой, кто нажал Start
+    max_users: int = 300
+    # ---- надёжность ----
+    healthcheck_url: str = ""     # адрес «пульса» (например, healthchecks.io), пусто — выключено
+    backup_days: int = 7          # раз во сколько дней присылать админу копию базы (0 — не присылать)
+
+    @property
+    def ai_configured(self) -> bool:
+        return bool(self.groq_api_key or self.gemini_api_key)
 
     @property
     def db_path(self) -> Path:
@@ -37,7 +54,8 @@ class Settings:
 
     def secrets(self) -> list[str]:
         """Значения, которые нельзя показывать в логах."""
-        return [s for s in (self.bot_token, self.api_hash) if s]
+        return [s for s in (self.bot_token, self.api_hash, self.groq_api_key, self.gemini_api_key,
+                            self.healthcheck_url) if s]
 
 
 def _int(name: str, default: int | None = None) -> int:
@@ -50,6 +68,17 @@ def _int(name: str, default: int | None = None) -> int:
         return int(raw)
     except ValueError:
         raise ConfigError(f"{name} в файле .env должно быть числом") from None
+
+
+def _str(name: str) -> str:
+    return os.getenv(name, "").strip().strip('"').strip("'")
+
+
+def _access_mode() -> str:
+    mode = _str("ACCESS_MODE").lower() or "invite"
+    if mode not in ("invite", "open"):
+        raise ConfigError("ACCESS_MODE в файле .env должно быть invite или open")
+    return mode
 
 
 def _path(name: str, default: str) -> Path:
@@ -76,6 +105,16 @@ def load_settings(require_bot: bool = True) -> Settings:
         retention_days=max(1, _int("RETENTION_DAYS", 30)),
         data_dir=_path("DATA_DIR", "data"),
         log_dir=_path("LOG_DIR", "logs"),
+        groq_api_key=_str("GROQ_API_KEY"),
+        gemini_api_key=_str("GEMINI_API_KEY"),
+        groq_model=_str("GROQ_MODEL"),
+        gemini_model=_str("GEMINI_MODEL"),
+        ai_min_score=min(10, max(0, _int("AI_MIN_SCORE", 5))),
+        ai_daily_limit=max(1, _int("AI_DAILY_LIMIT", 900)),
+        access_mode=_access_mode(),
+        max_users=max(1, _int("MAX_USERS", 300)),
+        healthcheck_url=_str("HEALTHCHECK_URL"),
+        backup_days=max(0, _int("BACKUP_DAYS", 7)),
     )
     settings.data_dir.mkdir(parents=True, exist_ok=True)
     settings.log_dir.mkdir(parents=True, exist_ok=True)

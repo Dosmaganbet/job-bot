@@ -1,0 +1,523 @@
+"""Искусственный интеллект: бесплатные Groq и Gemini через одинаковый (OpenAI-совместимый) API.
+
+Что он делает:
+* разбирает вакансию: должность, компания, город, формат, уровень, зарплата, контакт, суть одной строкой;
+* замечает мошенничество («50 000 в день», дропы, предоплата);
+* оценивает от 0 до 10, насколько вакансия подходит каждому человеку по его профилю;
+* превращает описание «кого ищу» обычными словами в списки слов для фильтра;
+* пишет черновик отклика.
+
+Надёжность:
+* сначала пробуем Groq, при ошибке или исчерпанном лимите — Gemini;
+* модель выбирается сама по списку доступных (модели у сервисов меняются, бот не сломается);
+* если оба сервиса недоступны, бот работает как раньше — только по словам.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import re
+import time
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from typing import Any, Awaitable, Callable
+
+log = logging.getLogger(__name__)
+
+GROQ_URL = "https://api.groq.com/openai/v1"
+GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/openai"
+# Предпочтения по порядку. Если модели уже нет, бот возьмёт похожую из списка доступных.
+GROQ_MODELS = ["openai/gpt-oss-120b", "openai/gpt-oss-20b", "qwen/qwen3.6-27b"]
+GEMINI_MODELS = ["gemini-3.8-flash-lite", "gemini-3.8-flash", "gemini-3.6-flash-lite", "gemini-3.6-flash",
+                 "gemini-flash-lite-latest", "gemini-flash-latest"]
+BAD_MODEL_WORDS = ("image", "tts", "audio", "live", "embed", "vision", "guard", "whisper", "veo", "imagen",
+                   "native", "computer", "robotics", "aqa")
+TIMEOUT = 25
+MAX_VACANCY_CHARS = 3500
+# Пауза между запросами к одному сервису, секунд: бесплатные лимиты считают запросы в минуту
+MIN_INTERVAL = {"groq": 2.1, "gemini": 4.1}
+
+# transport(method, url, headers, payload) -> (status, body_text, response_headers)
+Transport = Callable[[str, str, dict, dict | None], Awaitable[tuple[int, str, dict]]]
+
+
+class AIUnavailable(Exception):
+    """Ни один сервис сейчас не ответил — работаем без AI."""
+
+
+@dataclass
+class Provider:
+    name: str
+    base_url: str
+    api_key: str
+    preferred: list[str]
+    fixed_model: str = ""
+    daily_limit: int = 900
+    model: str = ""
+    bad_models: set[str] = field(default_factory=set)
+    blocked_until: float = 0.0
+    used_today: int = 0
+    day: str = ""
+    last_error: str = ""
+    min_interval: float = 0.0
+    next_at: float = 0.0
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
+
+    def ready(self) -> bool:
+        self._roll_day()
+        return time.time() >= self.blocked_until and self.used_today < self.daily_limit
+
+    def _roll_day(self) -> None:
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        if today != self.day:
+            self.day, self.used_today = today, 0
+
+    def block(self, seconds: float, why: str) -> None:
+        self.blocked_until = max(self.blocked_until, time.time() + seconds)
+        self.last_error = why
+
+
+async def aiohttp_transport(method: str, url: str, headers: dict, payload: dict | None):
+    import aiohttp
+    timeout = aiohttp.ClientTimeout(total=TIMEOUT)
+    async with aiohttp.ClientSession(timeout=timeout) as s:
+        async with s.request(method, url, headers=headers, json=payload) as r:
+            return r.status, await r.text(), dict(r.headers)
+
+
+def pick_model(available: list[str], preferred: list[str], bad: set[str], provider: str) -> str:
+    ids = [a.removeprefix("models/") for a in available]
+    for p in preferred:
+        if p in ids and p not in bad:
+            return p
+    good = [i for i in ids if i not in bad and not any(w in i.lower() for w in BAD_MODEL_WORDS)]
+    if provider == "groq":
+        good = [i for i in good if "gpt-oss" in i or "qwen" in i or "llama" in i] or good
+    else:
+        good = sorted([i for i in good if "flash" in i and "gemini" in i],
+                      key=lambda i: ("lite" not in i, "preview" in i or "exp" in i, i)) or good
+    return good[0] if good else (preferred[0] if preferred else "")
+
+
+class LLM:
+    """Отправляет запрос в первый доступный сервис и возвращает текст ответа."""
+
+    def __init__(self, providers: list[Provider], transport: Transport | None = None,
+                 on_problem: Callable[[str], None] | None = None):
+        self.providers = providers
+        self.transport = transport or aiohttp_transport
+        self.on_problem = on_problem
+        self.calls = 0
+        self.failures = 0
+
+    @property
+    def configured(self) -> bool:
+        return bool(self.providers)
+
+    def available(self) -> bool:
+        return any(p.ready() for p in self.providers)
+
+    def status(self) -> str:
+        if not self.providers:
+            return "выключен (нет ключей GROQ_API_KEY / GEMINI_API_KEY)"
+        parts = []
+        for p in self.providers:
+            p._roll_day()
+            state = "готов" if p.ready() else f"пауза ({p.last_error or 'лимит'})"
+            parts.append(f"{p.name}: {p.model or 'модель выберется при первом запросе'}, "
+                         f"запросов сегодня {p.used_today}/{p.daily_limit}, {state}")
+        return "; ".join(parts)
+
+    async def _ensure_model(self, p: Provider) -> None:
+        if p.model:
+            return
+        if p.fixed_model and p.fixed_model not in p.bad_models:
+            p.model = p.fixed_model
+            return
+        try:
+            status, body, _ = await self.transport("GET", f"{p.base_url}/models",
+                                                   {"Authorization": f"Bearer {p.api_key}"}, None)
+            if status == 200:
+                data = json.loads(body).get("data", [])
+                p.model = pick_model([m.get("id", "") for m in data], p.preferred, p.bad_models, p.name)
+            elif status in (401, 403):
+                raise _AuthError(status)
+        except _AuthError:
+            raise
+        except Exception as e:
+            log.warning("%s: не удалось получить список моделей (%s)", p.name, e)
+        if not p.model:
+            p.model = next((m for m in p.preferred if m not in p.bad_models), p.preferred[0])
+        log.info("AI %s: модель %s", p.name, p.model)
+
+    def _payload(self, p: Provider, messages: list[dict], max_tokens: int, json_mode: bool, simple: bool) -> dict:
+        body: dict[str, Any] = {"model": p.model, "messages": messages, "temperature": 0.2,
+                                "max_tokens": max_tokens}
+        if not simple:
+            if json_mode:
+                body["response_format"] = {"type": "json_object"}
+            if "gpt-oss" in p.model or p.name == "gemini":
+                body["reasoning_effort"] = "low"   # меньше «размышлений» — быстрее и дешевле по лимитам
+        return body
+
+    async def complete(self, system: str, user: str, max_tokens: int = 1200, json_mode: bool = True) -> str:
+        if not self.providers:
+            raise AIUnavailable("AI не настроен")
+        messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
+        for p in self.providers:
+            if not p.ready():
+                continue
+            text = await self._try(p, messages, max_tokens, json_mode)
+            if text is not None:
+                self.calls += 1
+                return text
+        self.failures += 1
+        raise AIUnavailable("ни один AI-сервис сейчас не ответил")
+
+    async def _try(self, p: Provider, messages, max_tokens, json_mode) -> str | None:
+        simple = False
+        boosted = False
+        for attempt in range(4):
+            async with p.lock:   # очередь: запросы к одному сервису не чаще min_interval
+                wait = p.next_at - time.monotonic()
+                if wait > 0:
+                    await asyncio.sleep(wait)
+                p.next_at = time.monotonic() + p.min_interval
+            if not p.ready():
+                return None
+            try:
+                await self._ensure_model(p)
+                p.used_today += 1
+                status, body, headers = await self.transport(
+                    "POST", f"{p.base_url}/chat/completions",
+                    {"Authorization": f"Bearer {p.api_key}", "Content-Type": "application/json"},
+                    self._payload(p, messages, max_tokens * (2 if boosted else 1), json_mode, simple))
+            except _AuthError as e:
+                self._auth_failed(p, e.status)
+                return None
+            except Exception as e:
+                log.warning("AI %s: нет связи (%s)", p.name, type(e).__name__)
+                p.block(30, "нет связи")
+                return None
+
+            if status == 200:
+                try:
+                    choice = json.loads(body)["choices"][0]
+                    text = choice["message"].get("content") or ""
+                    finish = choice.get("finish_reason") or ""
+                except (ValueError, KeyError, IndexError, TypeError):
+                    text, finish = "", ""
+                cut = finish == "length"
+                if text.strip() and not (cut and json_mode):
+                    return text
+                if not boosted:
+                    boosted = True    # модель «думала» слишком долго и не успела ответить — даём больше места
+                    continue
+                if not simple:
+                    simple = True     # всё ещё пусто — попробуем без дополнительных параметров
+                    continue
+                return text if text.strip() else None
+            low = body.lower()
+            if status == 429:
+                wait = _retry_after(headers, low)
+                p.block(wait, "лимит запросов")
+                log.warning("AI %s: лимит запросов, пауза %s с", p.name, int(wait))
+                return None
+            if status in (401, 403):
+                self._auth_failed(p, status)
+                return None
+            if status in (404,) or (status == 400 and "model" in low and ("not found" in low or "decommission" in low
+                                                                           or "does not exist" in low
+                                                                           or "not supported" in low)):
+                log.warning("AI %s: модель %s недоступна, выбираю другую", p.name, p.model)
+                p.bad_models.add(p.model)
+                p.model = ""
+                continue
+            if status == 400 and not simple:
+                simple = True         # сервис не понял параметр (response_format/reasoning) — без них
+                continue
+            if status >= 500:
+                p.block(60, f"ошибка сервиса {status}")
+                return None
+            log.warning("AI %s: ответ %s: %s", p.name, status, body[:300])
+            p.block(120, f"ответ {status}")
+            return None
+        return None
+
+    def _auth_failed(self, p: Provider, status: int) -> None:
+        p.block(6 * 3600, "ключ не принят")
+        log.error("AI %s: ключ не принят (HTTP %s). Проверьте ключ в .env", p.name, status)
+        if self.on_problem:
+            self.on_problem(f"Ключ {p.name.upper()} не принят сервисом (HTTP {status}). "
+                            "Проверьте его в файле .env. Пока работаю без этого сервиса.")
+
+
+class _AuthError(Exception):
+    def __init__(self, status: int):
+        self.status = status
+
+
+def _retry_after(headers: dict, body_low: str) -> float:
+    for k, v in headers.items():
+        if k.lower() == "retry-after":
+            try:
+                return min(3600.0, max(5.0, float(v)))
+            except ValueError:
+                pass
+    if "per day" in body_low or "daily" in body_low or "rpd" in body_low or "perday" in body_low:
+        return 3600.0
+    return 60.0
+
+
+def build_llm(settings, on_problem=None, transport: Transport | None = None) -> LLM:
+    providers = []
+    if settings.groq_api_key:
+        providers.append(Provider("groq", GROQ_URL, settings.groq_api_key, GROQ_MODELS,
+                                  settings.groq_model, settings.ai_daily_limit, min_interval=MIN_INTERVAL["groq"]))
+    if settings.gemini_api_key:
+        providers.append(Provider("gemini", GEMINI_URL, settings.gemini_api_key, GEMINI_MODELS,
+                                  settings.gemini_model, settings.ai_daily_limit,
+                                  min_interval=MIN_INTERVAL["gemini"]))
+    return LLM(providers, transport=transport, on_problem=on_problem)
+
+
+# =====================================================================
+#                     Задачи: что именно спрашиваем у AI
+# =====================================================================
+
+def parse_json(text: str) -> dict:
+    """Достаёт JSON из ответа, даже если модель добавила лишний текст или ```json."""
+    text = text.strip()
+    start, end = text.find("{"), text.rfind("}")
+    if start == -1 or end <= start:
+        raise ValueError("в ответе нет JSON")
+    return json.loads(text[start:end + 1])
+
+
+def _s(v: Any, limit: int = 200) -> str:
+    if v is None:
+        return ""
+    s = str(v).strip()
+    return "" if s.lower() in ("null", "none", "unknown", "n/a", "-", "нет", "не указано", "не указан") else s[:limit]
+
+
+def _b(v: Any) -> bool:
+    if isinstance(v, bool):
+        return v
+    return str(v).strip().lower() in ("true", "1", "yes", "да")
+
+
+def _score(v: Any) -> int | None:
+    try:
+        return max(0, min(10, round(float(v))))
+    except (TypeError, ValueError):
+        return None
+
+
+FORMATS = {"office": "офис", "remote": "удалённо", "hybrid": "гибрид"}
+LEVELS = {"intern": "стажёр", "junior": "junior", "middle": "middle", "senior": "senior", "lead": "lead"}
+
+
+@dataclass
+class Analysis:
+    is_vacancy: bool = True
+    scam: bool = False
+    scam_reason: str = ""
+    title: str = ""
+    company: str = ""
+    city: str = ""
+    work_format: str = ""
+    level: str = ""
+    salary: str = ""
+    contact: str = ""
+    summary: str = ""
+    scores: dict[int, tuple[int, str]] = field(default_factory=dict)
+
+    def to_cache(self) -> dict:
+        d = self.__dict__.copy()
+        d.pop("scores")
+        return d
+
+    @classmethod
+    def from_cache(cls, d: dict) -> "Analysis":
+        known = {k: v for k, v in d.items() if k in cls.__dataclass_fields__ and k != "scores"}
+        return cls(**known)
+
+    def tags(self) -> list[str]:
+        out = []
+        if self.level:
+            out.append(LEVELS.get(self.level, self.level))
+        if self.city:
+            out.append(self.city)
+        if self.work_format:
+            out.append(FORMATS.get(self.work_format, self.work_format))
+        return out
+
+
+@dataclass
+class ProfileCtx:
+    profile: str
+    dislikes: list[str] = field(default_factory=list)
+
+
+ANALYZE_SYSTEM = """Ты помощник бота, который присылает людям вакансии из Telegram-групп Казахстана.
+Тебе дают текст сообщения и (может быть) профили людей: кого они ищут.
+Ответь ТОЛЬКО JSON без пояснений, на русском языке, по схеме:
+{
+ "is_vacancy": true/false,   // это объявление о работе/стажировке/подработке? (резюме «ищу работу», реклама курсов, новости — false)
+ "scam": true/false,         // признаки мошенничества: огромный доход без опыта, «работа в телефоне», дропы,
+                             // приём платежей на свою карту, предоплата за обучение/форму, крипта, «пиши в лс +», 18+
+ "scam_reason": "коротко почему, если scam",
+ "title": "должность коротко",
+ "company": "компания или пусто",
+ "city": "город или пусто",
+ "format": "office|remote|hybrid|пусто",
+ "level": "intern|junior|middle|senior|lead|пусто",
+ "salary": "зарплата как в тексте или пусто",
+ "contact": "куда откликаться: @username, email, телефон или ссылка; пусто, если нет",
+ "summary": "суть вакансии одной строкой до 120 символов",
+ "scores": {"<id>": {"score": 0-10, "why": "до 80 символов"}}  // для каждого профиля: насколько подходит
+}
+Как ставить score: 9-10 — точно то, что ищет человек; 6-8 — скорее подходит; 4-5 — сомнительно;
+0-3 — не подходит (другая профессия, уровень, город при работе только в офисе). Если человек пишет,
+что без опыта/студент, а нужен опыт 3+ лет или senior — ставь низко. Удалённая работа подходит
+любому городу. Не выдумывай факты, которых нет в тексте."""
+
+
+class SmartAI:
+    """Задачи для AI поверх LLM. Все методы при ошибке бросают AIUnavailable."""
+
+    def __init__(self, llm: LLM):
+        self.llm = llm
+
+    @property
+    def configured(self) -> bool:
+        return self.llm.configured
+
+    def available(self) -> bool:
+        return self.llm.available()
+
+    def status(self) -> str:
+        return self.llm.status()
+
+    async def analyze(self, text: str, profiles: dict[int, ProfileCtx]) -> Analysis:
+        parts = [f"СООБЩЕНИЕ:\n{text[:MAX_VACANCY_CHARS]}"]
+        if profiles:
+            parts.append("ПРОФИЛИ (id: кого ищет):")
+            for uid, ctx in profiles.items():
+                line = f"{uid}: {ctx.profile[:400]}"
+                if ctx.dislikes:
+                    line += f" | НЕ интересно (нажимал «не то»): {'; '.join(ctx.dislikes)[:300]}"
+                parts.append(line)
+        else:
+            parts.append("ПРОФИЛЕЙ НЕТ: верни \"scores\": {}")
+        raw = await self.llm.complete(ANALYZE_SYSTEM, "\n".join(parts), max_tokens=1400 + 80 * len(profiles))
+        try:
+            d = parse_json(raw)
+        except ValueError as e:
+            raise AIUnavailable(f"AI ответил не JSON: {e}") from None
+        a = Analysis(
+            is_vacancy=_b(d.get("is_vacancy", True)),
+            scam=_b(d.get("scam", False)),
+            scam_reason=_s(d.get("scam_reason"), 150),
+            title=_s(d.get("title"), 100),
+            company=_s(d.get("company"), 80),
+            city=_s(d.get("city"), 40),
+            work_format=_s(d.get("format"), 20).lower(),
+            level=_s(d.get("level"), 20).lower(),
+            salary=_s(d.get("salary"), 80),
+            contact=_s(d.get("contact"), 120),
+            summary=_s(d.get("summary"), 160),
+        )
+        scores = d.get("scores") or {}
+        if isinstance(scores, dict):
+            for k, v in scores.items():
+                try:
+                    uid = int(str(k).strip())
+                except ValueError:
+                    continue
+                if uid not in profiles:
+                    continue
+                if isinstance(v, dict):
+                    sc, why = _score(v.get("score")), _s(v.get("why"), 120)
+                else:
+                    sc, why = _score(v), ""
+                if sc is not None:
+                    a.scores[uid] = (sc, why)
+        return a
+
+    async def score_batch(self, ctx: ProfileCtx, items: list[tuple[int, str]]) -> dict[int, tuple[int, str]]:
+        """Оценить сразу несколько вакансий для одного человека (экономит запросы)."""
+        system = ("Ты помогаешь подобрать вакансии. Дан профиль человека и список вакансий с номерами. "
+                  "Для каждой поставь оценку 0-10: насколько она подходит человеку (9-10 — точно его, "
+                  "6-8 — скорее да, 4-5 — сомнительно, 0-3 — нет; объявление не о работе — 0). "
+                  'Ответь ТОЛЬКО JSON: {"scores": {"<номер>": {"score": 0-10, "why": "до 80 символов"}}}')
+        lines = [f"ПРОФИЛЬ: {ctx.profile[:400]}"]
+        if ctx.dislikes:
+            lines.append(f"НЕ интересно: {'; '.join(ctx.dislikes)[:300]}")
+        for i, text in items:
+            lines.append(f"\n### {i}\n{text[:700]}")
+        raw = await self.llm.complete(system, "\n".join(lines), max_tokens=700 + 80 * len(items))
+        try:
+            d = parse_json(raw)
+        except ValueError as e:
+            raise AIUnavailable(f"AI ответил не JSON: {e}") from None
+        out = {}
+        wanted = {i for i, _ in items}
+        for k, v in (d.get("scores") or {}).items():
+            try:
+                i = int(str(k).strip().lstrip("#"))
+            except ValueError:
+                continue
+            if i not in wanted:
+                continue
+            sc = _score(v.get("score") if isinstance(v, dict) else v)
+            if sc is not None:
+                out[i] = (sc, _s(v.get("why"), 120) if isinstance(v, dict) else "")
+        return out
+
+    async def make_filter(self, profile: str) -> dict[str, Any]:
+        """Описание «кого ищу» -> слова для фильтра + аккуратный профиль."""
+        system = """Человек описал обычными словами, какую работу ищет (Казахстан, Telegram-группы с вакансиями).
+Составь для него фильтр. Ответь ТОЛЬКО JSON:
+{"profile": "его запрос, пересказанный ясно в 1-2 предложениях (кто он, что ищет, город/формат, опыт)",
+ "include": ["слова, хотя бы одно из которых будет в подходящей вакансии"],
+ "exclude": ["слова, которые точно означают неподходящую вакансию"],
+ "required": ["город/формат, если человек сказал, что это обязательно; иначе пусто"]}
+Правила для слов: 5-15 слов в include, до 8 в exclude, коротко, в нижнем регистре, на русском, казахском
+и английском (как пишут в вакансиях: «стажировка», «intern», «тәжірибе»). Формы слова бот найдёт сам
+(«стажировка» найдёт «стажировки»), поэтому пиши по одной форме. Не делай include слишком широким
+(не пиши «работа», «вакансия»). Для города добавь и вариант «удаленно»/«remote», если человек не против удалёнки."""
+        raw = await self.llm.complete(system, profile[:1500], max_tokens=1200)
+        try:
+            d = parse_json(raw)
+        except ValueError as e:
+            raise AIUnavailable(f"AI ответил не JSON: {e}") from None
+
+        def words(key: str, limit: int) -> list[str]:
+            v = d.get(key) or []
+            if isinstance(v, str):
+                v = v.split(",")
+            return [str(w).strip() for w in v if str(w).strip()][:limit]
+
+        return {"profile": _s(d.get("profile"), 500) or profile.strip()[:500],
+                "include": words("include", 20), "exclude": words("exclude", 12),
+                "required": words("required", 8)}
+
+    async def draft_reply(self, vacancy: str, about: str, name: str) -> str:
+        system = """Напиши короткий отклик на вакансию от лица соискателя — его отправят работодателю в Telegram.
+Правила: 4-7 предложений, вежливо и просто, без воды и пафоса. Язык — как в вакансии (русский, казахский
+или английский). Используй ТОЛЬКО факты о человеке из раздела «О СЕБЕ», ничего не выдумывай: если опыта
+нет, честно напиши, что готов учиться. Упомяни 1-2 требования вакансии, которым он соответствует.
+В конце — готовность созвониться и, если уместно, что резюме пришлёт. Без подписи «С уважением» и без
+квадратных скобок-заглушек. Ответь только текстом отклика."""
+        user = f"ВАКАНСИЯ:\n{vacancy[:MAX_VACANCY_CHARS]}\n\nО СЕБЕ ({name}):\n{about[:1200]}"
+        text = await self.llm.complete(system, user, max_tokens=1500, json_mode=False)
+        text = re.sub(r"^```\w*|```$", "", text.strip()).strip()
+        if not text:
+            raise AIUnavailable("пустой ответ")
+        return text[:2500]
+
+
+__all__ = ["LLM", "SmartAI", "Analysis", "ProfileCtx", "AIUnavailable", "build_llm", "parse_json", "pick_model"]

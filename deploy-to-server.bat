@@ -34,7 +34,8 @@ echo [2/5] Есть ли уже бот на сервере?
 set "MODE=first"
 ssh %SSHOPT% %HOST% "test -f ~/job-bot/.env"
 if not errorlevel 1 set "MODE=update"
-if "%MODE%"=="update" echo Бот уже есть на сервере - обновляю только код. База, фильтры и вход в Telegram на сервере не трогаю.
+if "%MODE%"=="update" echo Бот уже есть на сервере - обновляю код. База, фильтры и вход в Telegram на сервере не трогаю.
+if "%MODE%"=="update" echo Новые настройки из .env (ключи AI, пульс, доступ) тоже перенесу, токен и вход - нет.
 if "%MODE%"=="first" echo Первый перенос - отправлю код, .env, базу и вход в Telegram.
 
 if "%MODE%"=="first" if not exist data\reader.session echo ВНИМАНИЕ: нет data\reader.session - на сервере нужно будет войти заново.
@@ -53,9 +54,11 @@ scp %SSHOPT% "%ARCH%" %HOST%:job-bot.tgz
 set "ERR=%errorlevel%"
 del "%ARCH%"
 if not "%ERR%"=="0" goto fail
+if "%MODE%"=="update" scp %SSHOPT% .env %HOST%:job-bot.env.laptop
+if errorlevel 1 goto fail
 
 echo [5/5] Устанавливаю и запускаю на сервере - первый раз это 3-10 минут...
-ssh %SSHOPT% %HOST% "mkdir -p ~/job-bot && tar --warning=no-unknown-keyword -xzf ~/job-bot.tgz -C ~/job-bot && rm ~/job-bot.tgz && sed -i 's/\r$//' ~/job-bot/scripts/server-install.sh && bash ~/job-bot/scripts/server-install.sh"
+ssh %SSHOPT% %HOST% "mkdir -p ~/job-bot && tar --warning=no-unknown-keyword -xzf ~/job-bot.tgz -C ~/job-bot && rm ~/job-bot.tgz && (test -f ~/job-bot.env.laptop && mv ~/job-bot.env.laptop ~/job-bot/.env.laptop || true) && sed -i 's/\r$//' ~/job-bot/scripts/server-install.sh && bash ~/job-bot/scripts/server-install.sh"
 set "ERR=%errorlevel%"
 if not "%ERR%"=="0" if not "%ERR%"=="3" goto fail
 

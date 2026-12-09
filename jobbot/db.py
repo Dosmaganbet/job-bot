@@ -1,6 +1,8 @@
 """База данных SQLite: пользователи, фильтры, группы-источники, сообщения, отправленное."""
 from __future__ import annotations
 
+import hashlib
+import json
 import secrets
 import time
 from dataclasses import dataclass
@@ -65,7 +67,52 @@ CREATE TABLE IF NOT EXISTS uptime (
     started_at INTEGER PRIMARY KEY,
     last_seen  INTEGER NOT NULL
 );
+-- разбор вакансии искусственным интеллектом (один раз на текст)
+CREATE TABLE IF NOT EXISTS ai_cache (
+    text_hash  TEXT PRIMARY KEY,
+    created_at INTEGER NOT NULL,
+    data       TEXT NOT NULL
+);
+-- оценка «насколько вакансия подходит человеку» (0–10) для текущей версии его профиля
+CREATE TABLE IF NOT EXISTS ai_scores (
+    user_id     INTEGER NOT NULL,
+    text_hash   TEXT NOT NULL,
+    profile_ver TEXT NOT NULL,
+    score       INTEGER NOT NULL,
+    reason      TEXT NOT NULL DEFAULT '',
+    created_at  INTEGER NOT NULL,
+    PRIMARY KEY (user_id, text_hash)
+);
+-- «👎 Не то»: помогает AI понять, что человеку не подходит
+CREATE TABLE IF NOT EXISTS dislikes (
+    user_id    INTEGER NOT NULL,
+    text_hash  TEXT NOT NULL,
+    title      TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (user_id, text_hash)
+);
+-- «⭐ Сохранить»
+CREATE TABLE IF NOT EXISTS saved (
+    user_id    INTEGER NOT NULL,
+    chat_id    INTEGER NOT NULL,
+    message_id INTEGER NOT NULL,
+    saved_at   INTEGER NOT NULL,
+    PRIMARY KEY (user_id, chat_id, message_id)
+);
+-- служебные значения (когда был последний бэкап и т.п.)
+CREATE TABLE IF NOT EXISTS kv (
+    name  TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
 """
+
+# Колонки, которых не было в первой версии: добавляются в старую базу автоматически
+MIGRATIONS = {
+    "users": {
+        "profile": "TEXT NOT NULL DEFAULT ''",   # «кого ищу» обычными словами — для AI
+        "about": "TEXT NOT NULL DEFAULT ''",     # «о себе» — для черновиков откликов
+    },
+}
 
 
 @dataclass
@@ -74,6 +121,20 @@ class User:
     name: str
     joined_at: int
     paused: bool
+    profile: str = ""
+    about: str = ""
+
+    @property
+    def profile_ver(self) -> str:
+        return profile_version(self.profile)
+
+
+def profile_version(profile: str) -> str:
+    return hashlib.sha1(profile.strip().lower().encode("utf-8")).hexdigest()[:12]
+
+
+def _user(r) -> User:
+    return User(r["id"], r["name"], r["joined_at"], bool(r["paused"]), r["profile"] or "", r["about"] or "")
 
 
 @dataclass
@@ -109,7 +170,15 @@ class Database:
         await self.conn.execute("PRAGMA foreign_keys = ON")
         await self.conn.execute("PRAGMA journal_mode = WAL")
         await self.conn.executescript(SCHEMA)
+        await self._migrate()
         await self.conn.commit()
+
+    async def _migrate(self) -> None:
+        for table, cols in MIGRATIONS.items():
+            have = {r["name"] for r in await self._all(f"PRAGMA table_info({table})")}
+            for col, decl in cols.items():
+                if col not in have:
+                    await self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
 
     async def close(self) -> None:
         if self.conn:
@@ -163,16 +232,32 @@ class Database:
 
     async def get_user(self, user_id: int) -> User | None:
         r = await self._one("SELECT * FROM users WHERE id = ?", (user_id,))
-        return User(r["id"], r["name"], r["joined_at"], bool(r["paused"])) if r else None
+        return _user(r) if r else None
 
     async def list_users(self) -> list[User]:
         rows = await self._all("SELECT * FROM users ORDER BY joined_at")
-        return [User(r["id"], r["name"], r["joined_at"], bool(r["paused"])) for r in rows]
+        return [_user(r) for r in rows]
+
+    async def count_users(self) -> int:
+        r = await self._one("SELECT COUNT(*) AS n FROM users")
+        return r["n"]
 
     async def delete_user(self, user_id: int) -> bool:
         cur = await self._exec("DELETE FROM users WHERE id = ?", (user_id,))
-        await self._exec("DELETE FROM sent WHERE user_id = ?", (user_id,))
+        for table in ("sent", "ai_scores", "dislikes", "saved"):
+            await self._exec(f"DELETE FROM {table} WHERE user_id = ?", (user_id,))
         return cur.rowcount > 0
+
+    async def set_profile(self, user_id: int, profile: str) -> None:
+        await self._exec("UPDATE users SET profile = ? WHERE id = ?", (profile.strip(), user_id))
+        await self._exec("DELETE FROM ai_scores WHERE user_id = ?", (user_id,))
+
+    async def set_about(self, user_id: int, about: str) -> None:
+        await self._exec("UPDATE users SET about = ? WHERE id = ?", (about.strip(), user_id))
+
+    async def active_users(self) -> dict[int, User]:
+        rows = await self._all("SELECT * FROM users WHERE paused = 0")
+        return {r["id"]: _user(r) for r in rows}
 
     async def set_paused(self, user_id: int, paused: bool) -> None:
         await self._exec("UPDATE users SET paused = ? WHERE id = ?", (int(paused), user_id))
@@ -198,6 +283,16 @@ class Database:
 
     async def clear_words(self, user_id: int, kind: str) -> None:
         await self._exec("DELETE FROM keywords WHERE user_id = ? AND kind = ?", (user_id, kind))
+
+    async def replace_words(self, user_id: int, lists: dict[str, list[str]]) -> None:
+        """Заменяет все слова пользователя (используется, когда слова предложил AI)."""
+        await self.conn.execute("DELETE FROM keywords WHERE user_id = ?", (user_id,))
+        for kind, words in lists.items():
+            assert kind in KINDS
+            for w in words:
+                await self.conn.execute(
+                    "INSERT OR IGNORE INTO keywords(user_id, kind, word) VALUES (?, ?, ?)", (user_id, kind, w))
+        await self.conn.commit()
 
     async def get_filter(self, user_id: int) -> UserFilter:
         lists: dict[str, list[str]] = {k: [] for k in KINDS}
@@ -269,6 +364,10 @@ class Database:
         )
         return "changed"
 
+    async def get_message(self, chat_id: int, message_id: int) -> StoredMessage | None:
+        r = await self._one("SELECT * FROM messages WHERE chat_id = ? AND message_id = ?", (chat_id, message_id))
+        return StoredMessage(r["chat_id"], r["message_id"], r["date"], r["text"], r["text_hash"]) if r else None
+
     async def recent_messages(self, since: int) -> list[StoredMessage]:
         rows = await self._all(
             "SELECT * FROM messages WHERE date >= ? AND chat_id IN (SELECT chat_id FROM sources) "
@@ -300,6 +399,69 @@ class Database:
     async def unreserve_sent(self, user_id: int, text_hash: str) -> None:
         await self._exec("DELETE FROM sent WHERE user_id = ? AND text_hash = ?", (user_id, text_hash))
 
+    # ---------- AI ----------
+    async def get_ai(self, text_hash: str) -> dict | None:
+        r = await self._one("SELECT data FROM ai_cache WHERE text_hash = ?", (text_hash,))
+        if not r:
+            return None
+        try:
+            return json.loads(r["data"])
+        except ValueError:
+            return None
+
+    async def put_ai(self, text_hash: str, data: dict) -> None:
+        await self._exec("INSERT OR REPLACE INTO ai_cache(text_hash, created_at, data) VALUES (?, ?, ?)",
+                         (text_hash, now(), json.dumps(data, ensure_ascii=False)))
+
+    async def get_scores(self, text_hash: str, users: dict[int, User]) -> dict[int, tuple[int, str]]:
+        """Оценки для этих пользователей (только для их текущей версии профиля)."""
+        rows = await self._all("SELECT * FROM ai_scores WHERE text_hash = ?", (text_hash,))
+        out = {}
+        for r in rows:
+            u = users.get(r["user_id"])
+            if u and u.profile and r["profile_ver"] == u.profile_ver:
+                out[r["user_id"]] = (r["score"], r["reason"])
+        return out
+
+    async def put_score(self, user_id: int, text_hash: str, profile_ver: str, score: int, reason: str) -> None:
+        await self._exec(
+            "INSERT OR REPLACE INTO ai_scores(user_id, text_hash, profile_ver, score, reason, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)", (user_id, text_hash, profile_ver, score, reason[:200], now()))
+
+    # ---------- «Не то» и «Сохранить» ----------
+    async def add_dislike(self, user_id: int, text_hash: str, title: str) -> None:
+        await self._exec("INSERT OR REPLACE INTO dislikes(user_id, text_hash, title, created_at) VALUES (?, ?, ?, ?)",
+                         (user_id, text_hash, title[:120], now()))
+
+    async def recent_dislikes(self, user_id: int, limit: int = 8) -> list[str]:
+        rows = await self._all("SELECT title FROM dislikes WHERE user_id = ? AND title != '' "
+                               "ORDER BY created_at DESC LIMIT ?", (user_id, limit))
+        return [r["title"] for r in rows]
+
+    async def save_vacancy(self, user_id: int, chat_id: int, message_id: int) -> bool:
+        cur = await self._exec("INSERT OR IGNORE INTO saved(user_id, chat_id, message_id, saved_at) VALUES (?, ?, ?, ?)",
+                               (user_id, chat_id, message_id, now()))
+        return cur.rowcount == 1
+
+    async def unsave_vacancy(self, user_id: int, chat_id: int, message_id: int) -> bool:
+        cur = await self._exec("DELETE FROM saved WHERE user_id = ? AND chat_id = ? AND message_id = ?",
+                               (user_id, chat_id, message_id))
+        return cur.rowcount > 0
+
+    async def list_saved(self, user_id: int, limit: int = 20) -> list[StoredMessage]:
+        rows = await self._all(
+            "SELECT m.* FROM saved s JOIN messages m ON m.chat_id = s.chat_id AND m.message_id = s.message_id "
+            "WHERE s.user_id = ? ORDER BY s.saved_at DESC LIMIT ?", (user_id, limit))
+        return [StoredMessage(r["chat_id"], r["message_id"], r["date"], r["text"], r["text_hash"]) for r in rows]
+
+    # ---------- служебные значения ----------
+    async def kv_get(self, name: str, default: str = "") -> str:
+        r = await self._one("SELECT value FROM kv WHERE name = ?", (name,))
+        return r["value"] if r else default
+
+    async def kv_set(self, name: str, value: str) -> None:
+        await self._exec("INSERT OR REPLACE INTO kv(name, value) VALUES (?, ?)", (name, value))
+
     # ---------- статистика ----------
     async def incr(self, name: str, by: int = 1) -> None:
         await self._exec(
@@ -325,8 +487,14 @@ class Database:
     async def cleanup(self, retention_days: int) -> int:
         """Удаляет записи старше retention_days дней. Возвращает число удалённых сообщений."""
         cutoff = now() - retention_days * 86400
-        cur = await self._exec("DELETE FROM messages WHERE date < ?", (cutoff,))
+        # сохранённые вакансии («⭐») не удаляем, пока человек сам их не уберёт
+        cur = await self._exec(
+            "DELETE FROM messages WHERE date < ? AND NOT EXISTS (SELECT 1 FROM saved s "
+            "WHERE s.chat_id = messages.chat_id AND s.message_id = messages.message_id)", (cutoff,))
         await self._exec("DELETE FROM sent WHERE sent_at < ?", (cutoff,))
+        await self._exec("DELETE FROM ai_cache WHERE created_at < ?", (cutoff,))
+        await self._exec("DELETE FROM ai_scores WHERE created_at < ?", (cutoff,))
+        await self._exec("DELETE FROM dislikes WHERE created_at < ?", (now() - 90 * 86400,))
         await self._exec("DELETE FROM uptime WHERE last_seen < ?", (cutoff,))
         await self._exec("DELETE FROM invites WHERE used_by IS NOT NULL AND used_at < ?", (cutoff,))
         return cur.rowcount
