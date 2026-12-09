@@ -10,7 +10,7 @@ import asyncio
 import logging
 import time
 from dataclasses import dataclass
-from typing import Awaitable, Callable
+from typing import Any, Awaitable, Callable
 
 from aiogram.exceptions import (
     TelegramBadRequest,
@@ -34,6 +34,7 @@ class Outgoing:
     link: str | None = None
     on_fail: Callable[[], Awaitable[None]] | None = None   # вызвать, если отправить не удалось
     on_sent: Callable[[], Awaitable[None]] | None = None
+    markup: Any = None            # кнопки под сообщением (если нет — только «Открыть оригинал»)
 
 
 SendFunc = Callable[[Outgoing], Awaitable[None]]

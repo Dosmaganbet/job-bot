@@ -1,6 +1,7 @@
 """Обработчики для обычных пользователей: вход по коду, настройка фильтров, меню."""
 from __future__ import annotations
 
+import time
 from html import escape
 
 from aiogram import F, Router
@@ -9,9 +10,10 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, Message
 
+from ..ai import AIUnavailable
 from ..config import Settings
 from ..db import Database, User
-from ..filters import EXCLUDE, INCLUDE, KINDS, REQUIRED, clean_words
+from ..filters import EXCLUDE, INCLUDE, KINDS, REQUIRED, clean_words, UserFilter
 from ..service import VacancyService
 from . import keyboards as kb
 from .common import HELP, MAX_WORDS_PER_LIST, Registered, format_filter
@@ -36,6 +38,26 @@ class AddWords(StatesGroup):
     waiting = State()
 
 
+class ProfileSetup(StatesGroup):
+    waiting = State()     # человек описывает, кого ищет
+    confirm = State()     # AI предложил слова, ждём «Всё верно»
+
+
+class About(StatesGroup):
+    waiting = State()
+
+
+PROFILE_ASK = ("<b>Опишите обычными словами, какую работу ищете</b> — я сам подберу слова для поиска, "
+               "а AI будет отсеивать то, что вам не подходит.\n\n"
+               "Пример: <i>Студент 3 курса, кибербезопасность. Ищу стажировку или junior SOC/pentest "
+               "в Астане или удалённо. Опыта работы нет, знаю Linux и немного Python.</i>")
+ABOUT_ASK = ("<b>Коротко о себе</b> — это нужно для черновиков откликов (один раз, потом можно изменить "
+             "в «🧠 Мой профиль»).\nУчёба, навыки, опыт, языки, город. Пишите только правду — я ничего не "
+             "буду придумывать.\n\nПример: <i>Досхан, 3 курс AITU, кибербезопасность. Знаю Linux, сети, "
+             "основы Python, работал с Kali и Splunk на занятиях. Русский, казахский, английский B1.</i>")
+DRAFTS_PER_DAY = 20
+_drafts: dict[int, tuple[str, int]] = {}
+
 ASK = {
     INCLUDE: ("<b>Шаг 1 из 3. Что искать?</b>\nНапишите слова через запятую. Вакансия подойдёт, "
               "если в ней есть хотя бы одно из них.\n\nПример: <code>SOC, pentest, кибербезопасность, аналитик*</code>"),
@@ -49,34 +71,66 @@ WORDS = F.text & ~F.text.in_(kb.MENU_TEXTS) & ~F.text.startswith("/")
 SKIP = kb.inline([[("Пропустить ➡️", "setup:skip")]])
 
 
-async def try_code(message: Message, code: str, db: Database, state: FSMContext, settings: Settings) -> None:
+async def begin_setup(message: Message, state: FSMContext, service: VacancyService) -> None:
+    """Первая настройка: с AI — описание обычными словами, без AI — три шага со словами."""
+    if service.ai_on:
+        await state.set_state(ProfileSetup.waiting)
+        await message.answer(PROFILE_ASK, reply_markup=kb.inline([[("⌨️ Лучше настрою словами сам", "setup:manual")]]))
+    else:
+        await state.set_state(Setup.include)
+        await message.answer(ASK[INCLUDE])
+
+
+async def try_code(message: Message, code: str, db: Database, state: FSMContext, settings: Settings,
+                   service: VacancyService) -> None:
     if not await db.use_invite(code, message.from_user.id, message.from_user.full_name):
         await message.answer("Код не подошёл 😕 Проверьте его или попросите новый у администратора.")
         return
     await message.answer("✅ Доступ открыт! Давайте настроим, какие вакансии вам присылать.")
-    await state.set_state(Setup.include)
-    await message.answer(ASK[INCLUDE])
+    await begin_setup(message, state, service)
+
+
+async def open_register(message: Message, db: Database, state: FSMContext, settings: Settings,
+                        service: VacancyService) -> None:
+    """Открытый режим (ACCESS_MODE=open): любой может пользоваться ботом без кода."""
+    if await db.count_users() >= settings.max_users:
+        await message.answer("😕 Сейчас мест нет: бот достиг лимита пользователей. Попробуйте позже.")
+        service.notify_admin(f"Достигнут лимит пользователей ({settings.max_users}). "
+                             "Увеличьте MAX_USERS в .env, если нужно больше.")
+        return
+    await db.add_user(message.from_user.id, message.from_user.full_name)
+    await message.answer("👋 Здравствуйте! Я присылаю вакансии из Telegram-групп сразу, как они выходят, "
+                         "и только те, что подходят именно вам.")
+    await begin_setup(message, state, service)
 
 
 @gate.message(CommandStart(deep_link=True))
 async def gate_start_with_code(message: Message, command: CommandObject, db: Database,
-                               state: FSMContext, settings: Settings) -> None:
-    await try_code(message, command.args or "", db, state, settings)
+                               state: FSMContext, settings: Settings, service: VacancyService) -> None:
+    if settings.access_mode == "open":
+        return await open_register(message, db, state, settings, service)
+    await try_code(message, command.args or "", db, state, settings, service)
 
 
 @gate.message(CommandStart())
-async def gate_start(message: Message) -> None:
+async def gate_start(message: Message, db: Database, state: FSMContext, settings: Settings,
+                     service: VacancyService) -> None:
+    if settings.access_mode == "open":
+        return await open_register(message, db, state, settings, service)
     await message.answer("👋 Здравствуйте! Это закрытый бот с вакансиями.\n"
                          "Чтобы начать, отправьте <b>код приглашения</b>, который дал вам администратор.")
 
 
 @gate.message(F.text.regexp(r"^\s*[0-9A-Fa-f]{8}\s*$"))
-async def gate_code(message: Message, db: Database, state: FSMContext, settings: Settings) -> None:
-    await try_code(message, message.text, db, state, settings)
+async def gate_code(message: Message, db: Database, state: FSMContext, settings: Settings,
+                    service: VacancyService) -> None:
+    await try_code(message, message.text, db, state, settings, service)
 
 
 @gate.message()
-async def gate_other(message: Message) -> None:
+async def gate_other(message: Message, settings: Settings) -> None:
+    if settings.access_mode == "open":
+        return await message.answer("Нажмите /start, чтобы начать 🙂")
     await message.answer("Извините, бот доступен только по приглашению. "
                          "Отправьте код приглашения (8 символов), который дал вам администратор.")
 
@@ -159,11 +213,12 @@ async def setup_skip(call: CallbackQuery, state: FSMContext, db: Database, me: U
 # ---------- меню ----------
 @router.message(CommandStart())
 @router.message(Command("menu"))
-async def start(message: Message, state: FSMContext, me: User, db: Database, settings: Settings) -> None:
+async def start(message: Message, state: FSMContext, me: User, db: Database, settings: Settings,
+                service: VacancyService) -> None:
     await state.clear()
     if not (await db.get_filter(me.id)).include:
-        await state.set_state(Setup.include)
-        await message.answer("Давайте настроим фильтр.\n\n" + ASK[INCLUDE])
+        await message.answer("Давайте настроим, какие вакансии вам присылать.")
+        await begin_setup(message, state, service)
         return
     await show_menu(message, me, settings, "Меню — внизу 👇")
 
@@ -249,6 +304,8 @@ async def send_recent(message: Message, me: User, db: Database, service: Vacancy
     if not (await db.get_filter(me.id)).include:
         return await message.answer("Сначала добавьте слова для поиска: «➕ Добавить слова».")
     days = service.lookback_days
+    if service.ai_on and me.profile:
+        await message.answer("🔎 Ищу и проверяю вакансии через AI, это может занять до минуты…")
     n = await service.recent_for_user(me.id, days)
     if n:
         await message.answer(f"Нашёл {n} подходящих вакансий за последние {days} дн., присылаю 👇")
@@ -274,6 +331,214 @@ async def recent_cb(call: CallbackQuery, me: User, db: Database, service: Vacanc
 async def recent_yes(message: Message, state: FSMContext, me: User, db: Database, service: VacancyService) -> None:
     await state.clear()
     await send_recent(message, me, db, service)
+
+
+# ---------- профиль для AI («кого ищу» обычными словами) ----------
+def words_preview(lists: dict[str, list[str]]) -> str:
+    return format_filter(UserFilter(lists.get(INCLUDE, []), lists.get(EXCLUDE, []), lists.get(REQUIRED, [])))
+
+
+@router.callback_query(F.data == "setup:manual")
+async def setup_manual(call: CallbackQuery, state: FSMContext) -> None:
+    await call.answer()
+    await call.message.edit_reply_markup(reply_markup=None)
+    await state.set_state(Setup.include)
+    await call.message.answer(ASK[INCLUDE])
+
+
+@router.message(ProfileSetup.waiting, WORDS)
+async def profile_text(message: Message, state: FSMContext, service: VacancyService) -> None:
+    text = message.text.strip()
+    if len(text) < 15:
+        return await message.answer("Напишите чуть подробнее: кем хотите работать, какой у вас опыт, "
+                                    "город или удалённо. Одного-двух предложений хватит.")
+    if not service.ai_on:
+        await state.set_state(Setup.include)
+        return await message.answer("AI в этом боте не включён, поэтому настроим словами.\n\n" + ASK[INCLUDE])
+    await typing(message)
+    try:
+        res = await service.ai.make_filter(text)
+    except AIUnavailable:
+        await state.set_state(Setup.include)
+        return await message.answer("AI сейчас перегружен 😕 Давайте настроим словами, а описание "
+                                    "можно добавить позже в «🧠 Мой профиль».\n\n" + ASK[INCLUDE])
+    lists = {}
+    for kind in KINDS:
+        good, _ = clean_words(", ".join(res[kind]))
+        lists[kind] = good[:MAX_WORDS_PER_LIST]
+    if not lists[INCLUDE]:
+        return await message.answer("Не получилось подобрать слова. Опишите, пожалуйста, по-другому: "
+                                    "какая профессия или должность вам нужна?")
+    await state.set_state(ProfileSetup.confirm)
+    await state.update_data(profile=res["profile"], lists=lists)
+    await message.answer(
+        f"<b>Я понял так:</b>\n<i>{escape(res['profile'])}</i>\n\n"
+        f"<b>Слова для поиска:</b>\n{words_preview(lists)}\n\n"
+        "Сначала я ищу вакансии по этим словам, потом AI проверяет, что вакансия правда вам подходит.",
+        reply_markup=kb.inline([[("✅ Всё верно", "prof:ok")],
+                                [("✏️ Описать иначе", "prof:again"), ("⌨️ Слова сам", "setup:manual")],
+                                [("🧠 Сохранить профиль, слова не менять", "prof:only")]]))
+
+
+@router.callback_query(F.data.in_({"prof:ok", "prof:only"}))
+async def profile_ok(call: CallbackQuery, state: FSMContext, db: Database, me: User, settings: Settings,
+                     service: VacancyService) -> None:
+    data = await state.get_data()
+    if "profile" not in data:
+        return await call.answer("Это предложение устарело. Откройте «🧠 Мой профиль» ещё раз.", show_alert=True)
+    await state.clear()
+    await call.answer("Сохранено")
+    await call.message.edit_reply_markup(reply_markup=None)
+    await db.set_profile(me.id, data["profile"])
+    if call.data == "prof:ok" or not (await db.get_filter(me.id)).include:
+        await db.replace_words(me.id, data["lists"])
+    me = await db.get_user(me.id)
+    await show_menu(call.message, me, settings, "🎉 Готово! Новые подходящие вакансии буду присылать сразу.\n"
+                                                "Под каждой вакансией есть кнопки: ✍️ черновик отклика, "
+                                                "⭐ сохранить, 👎 не то (так я учусь).")
+    await call.message.answer(f"Показать, что уже нашлось за последние {service.lookback_days} дн.?",
+                              reply_markup=kb.inline([[("🔎 Показать", "recent")]]))
+
+
+@router.callback_query(F.data.in_({"prof:again", "prof:edit"}))
+async def profile_again(call: CallbackQuery, state: FSMContext, service: VacancyService) -> None:
+    await call.answer()
+    if not service.ai_on:
+        return await call.message.answer("AI в этом боте не включён администратором, поэтому поиск работает "
+                                          "только по словам: «➕ Добавить слова».")
+    await state.set_state(ProfileSetup.waiting)
+    await call.message.answer(PROFILE_ASK)
+
+
+@router.callback_query(F.data == "prof:clear")
+async def profile_clear(call: CallbackQuery, db: Database, me: User) -> None:
+    await db.set_profile(me.id, "")
+    await call.answer("AI-проверка выключена")
+    await call.message.edit_text("🧹 Профиль очищен: теперь присылаю всё, что подходит по словам. "
+                                 "Включить снова — «🧠 Мой профиль» → «✏️ Кого ищу».")
+
+
+@router.message(F.text == kb.BTN_PROFILE)
+@router.message(Command("profile"))
+async def profile_menu(message: Message, state: FSMContext, me: User, service: VacancyService) -> None:
+    await state.clear()
+    if service.ai_on:
+        ai = ("✅ AI проверяет каждую вакансию по вашему профилю" if me.profile
+              else "⚪️ AI-проверка выключена: опишите, кого ищете, — и я начну отсеивать лишнее")
+    else:
+        ai = "⚪️ AI в этом боте не включён, поиск только по словам"
+    text = (f"<b>🧠 Мой профиль</b>\n\n<b>Кого ищу:</b> {escape(me.profile) or '— не задано'}\n"
+            f"<b>О себе</b> (для откликов): {escape(me.about) or '— не заполнено'}\n\n{ai}")
+    rows = [[("✏️ Кого ищу", "prof:edit"), ("🙋 О себе", "about:edit")]]
+    if me.profile:
+        rows.append([("🧹 Выключить AI-проверку", "prof:clear")])
+    await message.answer(text, reply_markup=kb.inline(rows))
+
+
+@router.callback_query(F.data == "about:edit")
+async def about_edit(call: CallbackQuery, state: FSMContext) -> None:
+    await call.answer()
+    await state.set_state(About.waiting)
+    await call.message.answer(ABOUT_ASK)
+
+
+@router.message(About.waiting, WORDS)
+async def about_text(message: Message, state: FSMContext, db: Database, me: User, service: VacancyService) -> None:
+    text = message.text.strip()
+    if len(text) < 15:
+        return await message.answer("Напишите чуть подробнее: учёба, навыки, опыт — хотя бы одно-два предложения.")
+    data = await state.get_data()
+    await state.clear()
+    await db.set_about(me.id, text[:1500])
+    await message.answer("✅ Сохранил. Теперь кнопка «✍️ Отклик» под вакансиями пишет черновик о вас.")
+    if ref := data.get("draft"):
+        chat_id, message_id = (int(x) for x in ref.split(":"))
+        m = await db.get_message(chat_id, message_id)
+        if m:
+            me = await db.get_user(me.id)
+            await make_draft(message, me, m, service, db)
+
+
+# ---------- кнопки под вакансией ----------
+def _draft_allowed(uid: int) -> bool:
+    day = time.strftime("%Y-%m-%d")
+    d, n = _drafts.get(uid, (day, 0))
+    if d != day:
+        n = 0
+    if n >= DRAFTS_PER_DAY:
+        return False
+    _drafts[uid] = (day, n + 1)
+    return True
+
+
+async def typing(message: Message) -> None:
+    """Показывает «печатает…», пока AI думает."""
+    try:
+        await message.bot.send_chat_action(message.chat.id, "typing")
+    except Exception:
+        pass
+
+
+async def make_draft(message: Message, me: User, m, service: VacancyService, db: Database) -> None:
+    await typing(message)
+    try:
+        text = await service.ai.draft_reply(m.text, me.about, me.name)
+    except AIUnavailable:
+        return await message.answer("AI сейчас перегружен 😕 Попробуйте через пару минут.")
+    cached = await db.get_ai(m.text_hash) or {}
+    where = f"\n\n✉️ Куда отправить: {escape(str(cached['contact']))}" if cached.get("contact") else ""
+    await message.answer("✍️ <b>Черновик отклика</b> — проверьте и поправьте под себя:\n\n"
+                         f"{escape(text)}{where}")
+
+
+@router.callback_query(F.data.startswith("v:"))
+async def vacancy_action(call: CallbackQuery, state: FSMContext, db: Database, me: User,
+                         service: VacancyService) -> None:
+    try:
+        _, act, chat_id, message_id = call.data.split(":")
+        chat_id, message_id = int(chat_id), int(message_id)
+    except ValueError:
+        return await call.answer()
+    if act == "u":
+        await db.unsave_vacancy(me.id, chat_id, message_id)
+        await call.answer("Убрано из сохранённых")
+        return await call.message.edit_reply_markup(reply_markup=None)
+    m = await db.get_message(chat_id, message_id)
+    if m is None:
+        return await call.answer("Эта вакансия уже удалена из базы (старше 30 дней).", show_alert=True)
+    if act == "s":
+        ok = await db.save_vacancy(me.id, chat_id, message_id)
+        return await call.answer("⭐ Сохранено. Список — в «⭐ Сохранённые»" if ok else "Уже в сохранённых")
+    if act == "n":
+        await db.add_dislike(me.id, m.text_hash, await service.title_of(m))
+        await db.incr("dislikes")
+        if me.profile and service.ai_on:
+            return await call.answer("👌 Понял, такие буду присылать реже")
+        return await call.answer("👌 Понял. Чтобы такие не приходили: добавьте слово в «🚫 Исключить» или "
+                                 "опишите себя в «🧠 Мой профиль» — AI начнёт отсеивать лишнее.", show_alert=True)
+    if act == "d":
+        if not service.ai_on:
+            return await call.answer("AI в этом боте не включён администратором", show_alert=True)
+        if not me.about:
+            await state.set_state(About.waiting)
+            await state.update_data(draft=f"{chat_id}:{message_id}")
+            await call.answer()
+            return await call.message.answer(ABOUT_ASK)
+        if not _draft_allowed(me.id):
+            return await call.answer(f"На сегодня лимит черновиков ({DRAFTS_PER_DAY}) исчерпан", show_alert=True)
+        await call.answer("✍️ Пишу черновик…")
+        return await make_draft(call.message, me, m, service, db)
+    await call.answer()
+
+
+@router.message(F.text == kb.BTN_SAVED)
+async def saved_list(message: Message, state: FSMContext, me: User, service: VacancyService) -> None:
+    await state.clear()
+    n = await service.send_saved(me.id)
+    if not n:
+        return await message.answer("Пока пусто. Нажимайте «⭐ Сохранить» под вакансиями — они будут здесь "
+                                    "(и не удалятся через 30 дней).")
+    await message.answer(f"⭐ Ваши сохранённые вакансии (последние {n}) 👇")
 
 
 @router.message(F.text)
