@@ -13,8 +13,10 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, Message
 
 from ..db import Database
+from ..maintenance import send_backup
 from ..reader import ChatInfo, Reader, ReaderError
 from ..sender import Sender
+from ..service import VacancyService
 from . import keyboards as kb
 from .common import IsAdmin
 
@@ -44,7 +46,7 @@ async def admin_menu(message: Message, state: FSMContext) -> None:
     await state.clear()
     await message.answer(
         "<b>Админка</b>\nКоманды: /groups, /mygroups, /addgroup &lt;ссылка&gt;, /delgroup &lt;ID&gt;, "
-        "/invite, /users, /deluser &lt;ID&gt;, /stats", reply_markup=kb.admin_menu())
+        "/invite, /users, /deluser &lt;ID&gt;, /stats, /backup", reply_markup=kb.admin_menu())
 
 
 # ---------- группы-источники ----------
@@ -299,18 +301,30 @@ async def cmd_deluser(message: Message, command: CommandObject, db: Database, se
 
 
 # ---------- статистика ----------
-async def stats_text(db: Database, reader: Reader, sender: Sender) -> str:
+async def stats_text(db: Database, reader: Reader, sender: Sender, service: VacancyService,
+                     settings) -> str:
     c = await db.counters()
     users = await db.list_users()
     sources = await db.list_sources()
+    ai = escape(service.ai.status()) if service.ai_on else "выключен (нет ключей GROQ_API_KEY / GEMINI_API_KEY)"
+    last_backup = int(await db.kv_get("last_backup", "0") or 0)
     lines = [
         "<b>Статистика</b>",
         f"Прочитано сообщений из групп: {c.get('messages_read', 0)}",
         f"Отправлено вакансий: {c.get('vacancies_sent', 0)}",
-        f"Пользователей: {len(users)} (на паузе: {sum(u.paused for u in users)})",
+        f"Почти одинаковых вакансий склеено: {c.get('dup_fuzzy', 0)}",
+        f"Пользователей: {len(users)} (на паузе: {sum(u.paused for u in users)}, "
+        f"с AI-профилем: {sum(bool(u.profile) for u in users)})",
+        f"Доступ: {'открытый, лимит ' + str(settings.max_users) if settings.access_mode == 'open' else 'по приглашениям'}",
         f"Групп-источников: {len(sources)} (с ошибками: {sum(bool(s.last_error) for s in sources)})",
         f"Читатель: {escape(reader.status)}",
         f"В очереди на отправку: {sender.pending()}",
+        "",
+        f"<b>AI:</b> {ai}",
+        f"Запросов к AI: {c.get('ai_calls', 0)}, неудачных: {c.get('ai_failed', 0)}, "
+        f"отсеяно неподходящих: {c.get('ai_filtered', 0)}, помечено «мошенничество»: {c.get('scam_flagged', 0)}, "
+        f"нажатий «Не то»: {c.get('dislikes', 0)}",
+        f"Последняя копия базы: {fmt_time(last_backup) if last_backup else 'ещё не было'}",
         "",
         "<b>Когда бот был онлайн</b> (последние запуски):",
     ]
@@ -320,11 +334,27 @@ async def stats_text(db: Database, reader: Reader, sender: Sender) -> str:
 
 
 @router.message(Command("stats"))
-async def cmd_stats(message: Message, db: Database, reader: Reader, sender: Sender) -> None:
-    await message.answer(await stats_text(db, reader, sender))
+async def cmd_stats(message: Message, db: Database, reader: Reader, sender: Sender,
+                    service: VacancyService, settings) -> None:
+    await message.answer(await stats_text(db, reader, sender, service, settings))
 
 
 @router.callback_query(F.data == "adm:stats")
-async def cb_stats(call: CallbackQuery, db: Database, reader: Reader, sender: Sender) -> None:
+async def cb_stats(call: CallbackQuery, db: Database, reader: Reader, sender: Sender,
+                   service: VacancyService, settings) -> None:
     await call.answer()
-    await call.message.answer(await stats_text(db, reader, sender))
+    await call.message.answer(await stats_text(db, reader, sender, service, settings))
+
+
+# ---------- резервная копия ----------
+@router.message(Command("backup"))
+async def cmd_backup(message: Message, bot: Bot, db: Database, settings) -> None:
+    if not await send_backup(bot, settings, db):
+        await message.answer("❌ Не удалось сделать копию базы, подробности в логах.")
+
+
+@router.callback_query(F.data == "adm:backup")
+async def cb_backup(call: CallbackQuery, bot: Bot, db: Database, settings) -> None:
+    await call.answer("Готовлю копию…")
+    if not await send_backup(bot, settings, db):
+        await call.message.answer("❌ Не удалось сделать копию базы, подробности в логах.")

@@ -13,7 +13,10 @@ BTN_RESUME = "▶️ Возобновить"
 BTN_RECENT = "🔎 Что нашлось за последние дни"
 BTN_HELP = "❓ Помощь"
 BTN_ADMIN = "⚙️ Админ"
-MENU_TEXTS = {BTN_FILTERS, BTN_ADD, BTN_DEL, BTN_PAUSE, BTN_RESUME, BTN_RECENT, BTN_HELP, BTN_ADMIN}
+BTN_PROFILE = "🧠 Мой профиль"
+BTN_SAVED = "⭐ Сохранённые"
+MENU_TEXTS = {BTN_FILTERS, BTN_ADD, BTN_DEL, BTN_PAUSE, BTN_RESUME, BTN_RECENT, BTN_HELP, BTN_ADMIN,
+              BTN_PROFILE, BTN_SAVED}
 
 KIND_NAMES = {
     INCLUDE: "🔍 Искать",
@@ -24,12 +27,14 @@ KIND_NAMES = {
 
 def main_menu(paused: bool, is_admin: bool) -> ReplyKeyboardMarkup:
     rows = [
-        [KeyboardButton(text=BTN_FILTERS), KeyboardButton(text=BTN_ADD)],
-        [KeyboardButton(text=BTN_DEL), KeyboardButton(text=BTN_RESUME if paused else BTN_PAUSE)],
-        [KeyboardButton(text=BTN_RECENT), KeyboardButton(text=BTN_HELP)],
+        [KeyboardButton(text=BTN_RECENT)],
+        [KeyboardButton(text=BTN_PROFILE), KeyboardButton(text=BTN_FILTERS)],
+        [KeyboardButton(text=BTN_ADD), KeyboardButton(text=BTN_DEL)],
+        [KeyboardButton(text=BTN_SAVED), KeyboardButton(text=BTN_RESUME if paused else BTN_PAUSE)],
+        [KeyboardButton(text=BTN_HELP)],
     ]
     if is_admin:
-        rows.append([KeyboardButton(text=BTN_ADMIN)])
+        rows[-1].append(KeyboardButton(text=BTN_ADMIN))
     return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True)
 
 
@@ -44,6 +49,25 @@ def link_button(text: str, url: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=text, url=url)]])
 
 
+def vacancy_kb(link: str | None, chat_id: int, message_id: int, draft: bool = False,
+               saved: bool = False) -> InlineKeyboardMarkup:
+    """Кнопки под вакансией: открыть, черновик отклика, сохранить, «не то»."""
+    ref = f"{chat_id}:{message_id}"
+    rows: list[list[InlineKeyboardButton]] = []
+    if link:
+        rows.append([InlineKeyboardButton(text="🔗 Открыть оригинал", url=link)])
+    second = []
+    if draft:
+        second.append(InlineKeyboardButton(text="✍️ Отклик", callback_data=f"v:d:{ref}"))
+    if saved:
+        second.append(InlineKeyboardButton(text="🗑 Убрать", callback_data=f"v:u:{ref}"))
+    else:
+        second.append(InlineKeyboardButton(text="⭐ Сохранить", callback_data=f"v:s:{ref}"))
+        second.append(InlineKeyboardButton(text="👎 Не то", callback_data=f"v:n:{ref}"))
+    rows.append(second)
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
 def choose_kind() -> InlineKeyboardMarkup:
     return inline([[(KIND_NAMES[k], f"addkind:{k}")] for k in (INCLUDE, EXCLUDE, REQUIRED)])
 
@@ -53,5 +77,5 @@ def admin_menu() -> InlineKeyboardMarkup:
         [("📚 Группы-источники", "adm:sources"), ("➕ Добавить группу", "adm:addsrc")],
         [("👥 Выбрать из моих групп", "adm:mygroups:0")],
         [("🎟 Создать приглашение", "adm:invite"), ("🙋 Пользователи", "adm:users")],
-        [("📊 Статистика", "adm:stats")],
+        [("📊 Статистика", "adm:stats"), ("💾 Копия базы", "adm:backup")],
     ])

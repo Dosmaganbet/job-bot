@@ -1,0 +1,145 @@
+"""AI без интернета: ответы сервисов подменяются."""
+import json
+
+import pytest
+
+from jobbot.ai import LLM, AIUnavailable, Provider, SmartAI, parse_json, pick_model, ProfileCtx
+
+
+def test_pick_model_prefers_list_then_guesses():
+    assert pick_model(["openai/gpt-oss-20b", "openai/gpt-oss-120b"], ["openai/gpt-oss-120b"], set(), "groq") \
+        == "openai/gpt-oss-120b"
+    # нужной модели больше нет — берём похожую, а не голосовую/картиночную
+    assert pick_model(["whisper-large-v3", "openai/gpt-oss-30b"], ["openai/gpt-oss-120b"], set(), "groq") \
+        == "openai/gpt-oss-30b"
+    got = pick_model(["models/gemini-9-flash-image", "models/gemini-9-flash", "models/gemini-9-flash-lite",
+                      "models/text-embedding-9"], ["gemini-3.8-flash-lite"], set(), "gemini")
+    assert got == "gemini-9-flash-lite"
+
+
+def test_parse_json_tolerates_wrapping():
+    assert parse_json('Вот ответ:\n```json\n{"a": 1}\n```') == {"a": 1}
+    with pytest.raises(ValueError):
+        parse_json("нет json")
+
+
+class FakeHTTP:
+    """Сценарий ответов: {(provider, 'models'|'chat'): [(status, body, headers), ...]}"""
+
+    def __init__(self, script):
+        self.script = {k: list(v) for k, v in script.items()}
+        self.calls = []
+
+    async def __call__(self, method, url, headers, payload):
+        prov = "groq" if "groq" in url else "gemini"
+        kind = "models" if url.endswith("/models") else "chat"
+        self.calls.append((prov, kind, payload))
+        queue = self.script.get((prov, kind)) or [(500, "no script", {})]
+        return queue.pop(0) if len(queue) > 1 else queue[0]
+
+
+def chat(content):
+    return 200, json.dumps({"choices": [{"message": {"content": content}}]}), {}
+
+
+def models(*ids):
+    return 200, json.dumps({"data": [{"id": i} for i in ids]}), {}
+
+
+def providers():
+    return [Provider("groq", "https://api.groq.com/openai/v1", "k1", ["openai/gpt-oss-120b"]),
+            Provider("gemini", "https://generativelanguage.googleapis.com/v1beta/openai", "k2",
+                     ["gemini-3.8-flash-lite"])]
+
+
+ANALYSIS = json.dumps({
+    "is_vacancy": True, "scam": False, "title": "Аналитик SOC", "company": "Kaspi", "city": "Астана",
+    "format": "office", "level": "junior", "salary": "от 400 000 ₸", "contact": "@hr_kaspi",
+    "summary": "Junior SOC-аналитик в Kaspi", "scores": {"100": {"score": 9, "why": "SOC, junior"},
+                                                           "200": 2, "999": 10}})
+
+
+async def test_analyze_parses_and_keeps_only_known_users():
+    http = FakeHTTP({("groq", "models"): [models("openai/gpt-oss-120b")], ("groq", "chat"): [chat(ANALYSIS)]})
+    ai = SmartAI(LLM(providers()[:1], transport=http))
+    a = await ai.analyze("Ищем SOC", {100: ProfileCtx("SOC junior"), 200: ProfileCtx("бухгалтер")})
+    assert a.title == "Аналитик SOC" and a.level == "junior" and a.contact == "@hr_kaspi"
+    assert a.scores == {100: (9, "SOC, junior"), 200: (2, "")}      # 999 не спрашивали — отброшен
+    assert a.tags() == ["junior", "Астана", "офис"]
+    body = http.calls[-1][2]
+    assert body["model"] == "openai/gpt-oss-120b" and body["response_format"] == {"type": "json_object"}
+
+
+async def test_fallback_to_gemini_on_rate_limit():
+    http = FakeHTTP({
+        ("groq", "models"): [models("openai/gpt-oss-120b")],
+        ("groq", "chat"): [(429, '{"error": "rate limit"}', {"retry-after": "30"})],
+        ("gemini", "models"): [models("models/gemini-3.8-flash-lite")],
+        ("gemini", "chat"): [chat('{"ok": true}')],
+    })
+    llm = LLM(providers(), transport=http)
+    assert await llm.complete("s", "u") == '{"ok": true}'
+    assert not llm.providers[0].ready()           # Groq на паузе
+    assert llm.providers[1].model == "gemini-3.8-flash-lite"
+    # следующий запрос сразу идёт в Gemini
+    await llm.complete("s", "u")
+    assert [c[0] for c in http.calls if c[1] == "chat"] == ["groq", "gemini", "gemini"]
+
+
+async def test_removed_model_is_replaced_automatically():
+    http = FakeHTTP({
+        ("groq", "models"): [models("openai/gpt-oss-120b", "openai/gpt-oss-20b")],
+        ("groq", "chat"): [(404, '{"error": "model_not_found"}', {}), chat("привет")],
+    })
+    llm = LLM(providers()[:1], transport=http)
+    assert await llm.complete("s", "u", json_mode=False) == "привет"
+    assert llm.providers[0].model == "openai/gpt-oss-20b"
+
+
+async def test_unknown_parameter_retried_without_extras():
+    http = FakeHTTP({("groq", "models"): [models("openai/gpt-oss-120b")],
+                     ("groq", "chat"): [(400, '{"error": "response_format unsupported"}', {}), chat("{}")]})
+    llm = LLM(providers()[:1], transport=http)
+    await llm.complete("s", "u")
+    last = http.calls[-1][2]
+    assert "response_format" not in last and "reasoning_effort" not in last
+
+
+async def test_bad_key_reports_and_gives_up():
+    problems = []
+    http = FakeHTTP({("groq", "models"): [(401, "bad key", {})]})
+    llm = LLM(providers()[:1], transport=http, on_problem=problems.append)
+    with pytest.raises(AIUnavailable):
+        await llm.complete("s", "u")
+    assert problems and "GROQ" in problems[0]
+    assert not llm.available()
+
+
+async def test_daily_limit_is_respected():
+    p = providers()[:1]
+    p[0].daily_limit = 1
+    http = FakeHTTP({("groq", "models"): [models("openai/gpt-oss-120b")], ("groq", "chat"): [chat("{}")]})
+    llm = LLM(p, transport=http)
+    await llm.complete("s", "u")
+    with pytest.raises(AIUnavailable):
+        await llm.complete("s", "u")
+
+
+async def test_make_filter_and_draft():
+    http = FakeHTTP({("groq", "models"): [models("openai/gpt-oss-120b")], ("groq", "chat"): [
+        chat('{"profile": "Студент, ищет стажировку SOC в Астане", "include": ["soc", "стажировка"], '
+             '"exclude": ["senior"], "required": "астана, remote"}'),
+        chat("```\nЗдравствуйте! Хочу откликнуться.\n```")]})
+    ai = SmartAI(LLM(providers()[:1], transport=http))
+    f = await ai.make_filter("я студент ищу стажировку")
+    assert f["include"] == ["soc", "стажировка"] and f["required"] == ["астана", "remote"]
+    assert await ai.draft_reply("вакансия", "о себе", "Досхан") == "Здравствуйте! Хочу откликнуться."
+
+
+async def test_cut_off_answer_retried_with_more_room():
+    cut = 200, json.dumps({"choices": [{"message": {"content": '{"a": '}, "finish_reason": "length"}]}), {}
+    http = FakeHTTP({("groq", "models"): [models("openai/gpt-oss-120b")], ("groq", "chat"): [cut, chat('{"a": 1}')]})
+    llm = LLM(providers()[:1], transport=http)
+    assert await llm.complete("s", "u", max_tokens=100) == '{"a": 1}'
+    sent = [c[2]["max_tokens"] for c in http.calls if c[1] == "chat"]
+    assert sent == [100, 200]
