@@ -328,6 +328,25 @@ def _score(v: Any) -> int | None:
         return None
 
 
+def _skills(v: Any) -> list[str]:
+    if not isinstance(v, list):
+        return []
+    out: list[str] = []
+    for x in v:
+        name = _s(x, 40).strip(" .,;")
+        if name and name.lower() not in {o.lower() for o in out}:
+            out.append(name)
+    return out[:6]
+
+
+def _money(v: Any) -> int:
+    try:
+        n = int(float(str(v).replace(" ", "").replace("\u00a0", "").replace(",", ".")))
+    except (TypeError, ValueError):
+        return 0
+    return n if 0 < n < 10**10 else 0
+
+
 FORMATS = {"office": "офис", "remote": "удалённо", "hybrid": "гибрид"}
 LEVELS = {"intern": "стажёр", "junior": "junior", "middle": "middle", "senior": "senior", "lead": "lead"}
 
@@ -345,6 +364,11 @@ class Analysis:
     salary: str = ""
     contact: str = ""
     summary: str = ""
+    skills: list[str] = field(default_factory=list)   # что требуют: Linux, Python, SIEM...
+    salary_min: int = 0          # зарплата числами (0 — не указана)
+    salary_max: int = 0
+    currency: str = ""           # KZT / USD / EUR / RUB ...
+    salary_period: str = ""      # month / year / day / hour
     scores: dict[int, tuple[int, str]] = field(default_factory=dict)
 
     def to_cache(self) -> dict:
@@ -390,6 +414,12 @@ ANALYZE_SYSTEM = """Ты помощник бота, который присыл�
  "salary": "зарплата как в тексте или пусто",
  "contact": "куда откликаться: @username, email, телефон или ссылка; пусто, если нет",
  "summary": "суть вакансии одной строкой до 120 символов",
+ "skills": ["Linux", "SIEM"],  // до 6 главных навыков/технологий/языков, которые требуют; коротко, по-английски
+                               // общепринятыми названиями (English, Python, Excel, 1C, Active Directory); нет — []
+ "salary_min": число или null, // зарплата числами: «от 300 000» → min 300000; «до 400к» → max 400000;
+ "salary_max": число или null, // «250-350 тыс» → 250000 и 350000; одна сумма — и min, и max
+ "currency": "KZT|USD|EUR|RUB|пусто",  // ₸, тг, тенге = KZT; если валюты нет, но это Казахстан — KZT
+ "salary_period": "month|year|day|hour|пусто",  // за какой период; обычно month
  "scores": {"<id>": {"score": 0-10, "why": "до 80 символов"}}  // для каждого профиля: насколько подходит
 }
 Как ставить score: 9-10 — точно то, что ищет человек; 6-8 — скорее подходит; 4-5 — сомнительно;
@@ -427,7 +457,7 @@ class SmartAI:
             parts.append("ПРОФИЛЕЙ НЕТ: верни \"scores\": {}")
         d = None
         for attempt in range(2):   # модель иногда отвечает кривым JSON — пробуем ещё раз
-            raw = await self.llm.complete(ANALYZE_SYSTEM, "\n".join(parts), max_tokens=1400 + 80 * len(profiles))
+            raw = await self.llm.complete(ANALYZE_SYSTEM, "\n".join(parts), max_tokens=1700 + 80 * len(profiles))
             try:
                 d = parse_json(raw)
                 break
@@ -447,6 +477,11 @@ class SmartAI:
             salary=_s(d.get("salary"), 80),
             contact=_s(d.get("contact"), 120),
             summary=_s(d.get("summary"), 160),
+            skills=_skills(d.get("skills")),
+            salary_min=_money(d.get("salary_min")),
+            salary_max=_money(d.get("salary_max")),
+            currency=_s(d.get("currency"), 5).upper(),
+            salary_period=_s(d.get("salary_period"), 10).lower(),
         )
         scores = d.get("scores") or {}
         if isinstance(scores, dict):
@@ -549,6 +584,64 @@ class SmartAI:
         if not text:
             raise AIUnavailable("пустой ответ")
         return text[:2500]
+
+
+    async def interview_prep(self, vacancy: str, about: str) -> dict:
+        """5 вероятных вопросов на собеседовании с короткими ответами на простом английском."""
+        system = """Ты готовишь соискателя к собеседованию по конкретной вакансии. Его английский слабый
+(pre-intermediate), поэтому ответы на английском — короткие (1-3 предложения), простыми словами, без идиом.
+Дай 5 самых вероятных вопросов именно по этой вакансии (1 про себя/мотивацию, 3 по навыкам из вакансии,
+1 ситуационный). Ответы строй ТОЛЬКО на фактах из «О СЕБЕ». Если нужного опыта нет — честный ответ:
+что изучал(а) или как будет учиться; не выдумывай опыт, проекты и цифры. Где нужен личный пример, которого
+нет в «О СЕБЕ», — оставь в ответе заглушку в квадратных скобках, например [ваш учебный проект].
+Ответь ТОЛЬКО JSON:
+{"questions": [{"q": "вопрос на английском", "ru": "перевод вопроса", "a": "ответ на простом английском",
+   "tip": "подсказка по-русски: что важно сказать, до 100 символов"}],
+ "ask": ["2-3 вопроса, которые кандидату стоит задать работодателю, на английском"],
+ "review": ["3-4 темы, которые повторить перед собеседованием, по-русски, коротко"]}"""
+        user = f"ВАКАНСИЯ:\n{vacancy[:MAX_VACANCY_CHARS]}\n\nО СЕБЕ:\n{about[:1200] or '(не заполнено)'}"
+        d = parse_json(await self.llm.complete(system, user, max_tokens=3000))
+        qs = []
+        for q in d.get("questions") or []:
+            if isinstance(q, dict) and _s(q.get("q")):
+                qs.append({"q": _s(q.get("q"), 300), "ru": _s(q.get("ru"), 300), "a": _s(q.get("a"), 600),
+                           "tip": _s(q.get("tip"), 160)})
+        if not qs:
+            raise AIUnavailable("пустой ответ")
+        return {"questions": qs[:6], "ask": [_s(x, 200) for x in (d.get("ask") or []) if _s(x)][:3],
+                "review": [_s(x, 120) for x in (d.get("review") or []) if _s(x)][:4]}
+
+    async def resume_tips(self, about: str, profile: str, skills: list[tuple[str, int]], total: int,
+                          samples: list[str]) -> dict:
+        """Сравнивает «О себе» с тем, что просят в подходящих вакансиях."""
+        system = """Ты карьерный консультант. Дано: что человек написал о себе, кого он ищет, какие навыки
+чаще всего требуют в подходящих ему вакансиях (с числом вакансий) и несколько примеров вакансий.
+Задача: честно сравнить. Не выдумывай, что человек умеет: если навыка нет в «О СЕБЕ», считай, что его нет
+(но учитывай синонимы и русские названия: «линукс» = Linux, «английский B1» = English).
+Ответь ТОЛЬКО JSON на русском:
+{"have": ["навыки из списка, которые у него уже есть"],
+ "missing": [{"skill": "название", "count": число вакансий, "how": "как быстро подтянуть: 1 конкретный шаг
+   и бесплатный тип ресурса (курс, лаба, документация), до 150 символов"}],   // 3-5 самых частых
+ "about_fix": "улучшенный текст «О себе» (4-7 предложений) ТОЛЬКО из его фактов, лучше структурированный,
+   с ключевыми словами из вакансий, которые у него реально есть; без выдуманного опыта",
+ "tips": ["2-3 коротких совета по резюме/откликам, конкретно под эти вакансии"]}"""
+        lines = [f"О СЕБЕ:\n{about[:1200] or '(не заполнено)'}", f"\nКОГО ИЩЕТ:\n{profile[:400] or '(не заполнено)'}",
+                 f"\nНАВЫКИ В ВАКАНСИЯХ (всего вакансий: {total}):"]
+        lines += [f"- {name}: {n}" for name, n in skills[:20]]
+        lines.append("\nПРИМЕРЫ ВАКАНСИЙ:")
+        lines += [f"- {x[:200]}" for x in samples[:10]]
+        d = parse_json(await self.llm.complete(system, "\n".join(lines), max_tokens=2500))
+        missing = []
+        for m in d.get("missing") or []:
+            if isinstance(m, dict) and _s(m.get("skill")):
+                try:
+                    count = int(m.get("count") or 0)
+                except (TypeError, ValueError):
+                    count = 0
+                missing.append({"skill": _s(m.get("skill"), 40), "count": count, "how": _s(m.get("how"), 200)})
+        return {"have": [_s(x, 40) for x in (d.get("have") or []) if _s(x)][:10], "missing": missing[:5],
+                "about_fix": _s(d.get("about_fix"), 1200),
+                "tips": [_s(x, 200) for x in (d.get("tips") or []) if _s(x)][:3]}
 
 
 __all__ = ["LLM", "SmartAI", "Analysis", "ProfileCtx", "AIUnavailable", "build_llm", "parse_json", "pick_model"]

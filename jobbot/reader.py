@@ -1,11 +1,15 @@
 """Читатель: заходит в Telegram под вашим аккаунтом и ТОЛЬКО читает группы из списка источников.
 
-Он ничего не пишет, не ставит реакции, не отмечает прочитанным и не вступает в группы.
+Он ничего не пишет, не ставит реакции и не отмечает прочитанным. В новую группу вступает только тогда,
+когда админ сам нажал «➕ Вступить и читать» в разделе «🧭 Новые группы».
 Личные чаты и группы не из списка полностью игнорируются (даже не сохраняются).
+Попутно запоминает, на какие публичные группы ссылаются вакансии и откуда их пересылают, —
+так бот находит новые группы-источники.
 """
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import re
 import time
@@ -45,6 +49,21 @@ FATAL_AUTH = (AuthKeyUnregisteredError, AuthKeyDuplicatedError, SessionRevokedEr
 LOST_ACCESS = (ChannelPrivateError, ChatForbiddenError, ChannelInvalidError)
 
 
+# t.me/<имя> в тексте: служебные пути Telegram и боты — не группы
+TG_LINK = re.compile(r"(?:https?://)?(?:t|telegram)\.me/(?!\+|joinchat/|c/|s/|addlist/|share/|iv\b|proxy|socks|"
+                     r"addstickers/|addemoji/|setlanguage/|login/|boost/|m/)([A-Za-z][A-Za-z0-9_]{4,31})\b", re.I)
+
+
+def candidate_names(text: str, urls: list[str] = ()) -> set[str]:
+    names = set()
+    for chunk in [text or ""] + list(urls):
+        for m in TG_LINK.finditer(chunk):
+            name = m.group(1).lower()
+            if not name.endswith("bot"):
+                names.add(name)
+    return names
+
+
 class ReaderError(Exception):
     """Понятная ошибка для админа (например, «аккаунт не состоит в группе»)."""
 
@@ -78,6 +97,12 @@ class UnavailableReader:
         raise ReaderError(f"Читатель сейчас недоступен: {self.status}")
 
     async def my_groups(self, limit: int = 300):
+        raise ReaderError(f"Читатель сейчас недоступен: {self.status}")
+
+    async def describe(self, username: str) -> dict:
+        raise ReaderError(f"Читатель сейчас недоступен: {self.status}")
+
+    async def join(self, username: str):
         raise ReaderError(f"Читатель сейчас недоступен: {self.status}")
 
 
@@ -148,9 +173,25 @@ class Reader:
         text = f"{inc.text}\n\n🖼 Текст с картинки:\n{found}" if inc.text else f"🖼 Текст с картинки:\n{found}"
         return Incoming(inc.chat_id, inc.message_id, inc.date, text)
 
+    async def _collect(self, msg) -> None:
+        """Запоминает публичные группы, на которые ссылается сообщение или откуда оно переслано."""
+        try:
+            fwd = getattr(msg, "forward", None)
+            chat = getattr(fwd, "chat", None) if fwd else None
+            fname = getattr(chat, "username", None) if isinstance(chat, types.Channel) else None
+            if fname:
+                await self.db.note_candidate(fname, forwarded=True)
+            urls = [e.url for e in (getattr(msg, "entities", None) or [])
+                    if isinstance(e, types.MessageEntityTextUrl)]
+            for name in candidate_names(msg.message or "", urls) - {(fname or "").lower()}:
+                await self.db.note_candidate(name)
+        except Exception:
+            log.debug("Не удалось разобрать ссылки сообщения", exc_info=True)
+
     async def _on_new(self, event) -> None:
         if event.chat_id not in self.source_ids or event.message.action:
             return
+        await self._collect(event.message)
         try:
             m = await self.service.ingest(await self._incoming(event.message))
             if m:
@@ -203,6 +244,7 @@ class Reader:
                     try:
                         msgs = await self.fetch_missed(src.chat_id, src.last_message_id)
                         for msg in msgs:
+                            await self._collect(msg)
                             m = await self.service.ingest(await self._incoming(msg))
                             if m:
                                 fresh.append(m)
@@ -316,6 +358,45 @@ class Reader:
         if getattr(entity, "left", False):
             raise ReaderError("Ваш аккаунт не состоит в этой группе. Вступите в неё вручную, затем добавьте снова.")
         return ChatInfo(utils.get_peer_id(entity), getattr(entity, "title", "") or str(entity.id),
+                        getattr(entity, "username", None))
+
+    async def describe(self, username: str) -> dict:
+        """Что это за @имя: канал, группа, человек или бот; название и число участников."""
+        self._require()
+        try:
+            entity = await self.client.get_entity(username)
+        except (UsernameNotOccupiedError, UsernameInvalidError, ValueError):
+            return {"kind": "none", "title": "", "members": 0}
+        except FloodWaitError as e:
+            raise ReaderError(f"Telegram просит подождать {e.seconds} с. Попробуйте позже.") from None
+        if isinstance(entity, types.User):
+            return {"kind": "bot" if entity.bot else "user", "title": "", "members": 0}
+        kind = "group" if getattr(entity, "megagroup", False) else "channel"
+        members = getattr(entity, "participants_count", None) or 0
+        if not members and isinstance(entity, types.Channel):
+            with contextlib.suppress(Exception):
+                full = await self.client(functions.channels.GetFullChannelRequest(entity))
+                members = full.full_chat.participants_count or 0
+        joined = not getattr(entity, "left", True)
+        return {"kind": kind, "title": getattr(entity, "title", "") or username, "members": members,
+                "joined": joined, "chat_id": utils.get_peer_id(entity)}
+
+    async def join(self, username: str) -> ChatInfo:
+        """Вступает в публичную группу/канал (только по нажатию админа) и возвращает её данные."""
+        self._require()
+        try:
+            entity = await self.client.get_entity(username)
+            if isinstance(entity, types.User):
+                raise ReaderError("Это личный аккаунт, а не группа.")
+            if getattr(entity, "left", True):
+                await self.client(functions.channels.JoinChannelRequest(entity))
+        except (UsernameNotOccupiedError, UsernameInvalidError, ValueError):
+            raise ReaderError("Группа с таким именем не найдена") from None
+        except FloodWaitError as e:
+            raise ReaderError(f"Telegram просит подождать {e.seconds // 60 + 1} мин. Попробуйте позже.") from None
+        except LOST_ACCESS:
+            raise ReaderError("В эту группу нельзя вступить (закрыта или по заявке)") from None
+        return ChatInfo(utils.get_peer_id(entity), getattr(entity, "title", "") or username,
                         getattr(entity, "username", None))
 
     async def my_groups(self, limit: int = 300) -> list[ChatInfo]:

@@ -138,4 +138,4 @@ async def test_whats_new_sent_once(db, sender, outbox):
     msgs = outbox.to(USER)
     assert len(msgs) == 1 and "Что нового" in msgs[0].text
     buttons = [b.text for row in msgs[0].markup.keyboard for b in row]
-    assert "✅ Мои отклики" in buttons and "🔔 Уведомления" in buttons
+    assert "✅ Мои отклики" in buttons and "⚙️ Настройки" in buttons

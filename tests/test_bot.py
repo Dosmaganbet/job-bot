@@ -62,6 +62,15 @@ class FakeReader:
     async def my_groups(self):
         return [ChatInfo(-100555, "IT Jobs", "itjobs"), ChatInfo(-100666, "Работа Астана", None)]
 
+    async def describe(self, username):
+        if username.startswith("hr_"):
+            return {"kind": "user", "title": "", "members": 0}
+        return {"kind": "channel", "title": f"Канал {username}", "members": 1500}
+
+    async def join(self, username):
+        self.joined = username
+        return ChatInfo(-100777, f"Канал {username}", username)
+
 
 class Harness:
     def __init__(self, db, service, sender, **settings_kw):
@@ -298,7 +307,7 @@ async def test_vacancy_buttons(ha, ai_service):
     out = await ha.say(FRIEND, kb.BTN_APPLIED)
     assert any("Пока пусто" in t for t in out)
     await ha.press(FRIEND, "v:a:-100555:7")
-    assert [m.message_id for m, _ in await ha.db.list_applied(FRIEND)] == [7]
+    assert [m.message_id for m, *_ in await ha.db.list_applied(FRIEND)] == [7]
     await ha.say(FRIEND, kb.BTN_APPLIED)
     await ai_service.sender.join()
     await ha.press(FRIEND, "v:a:-100555:7")                  # повторное нажатие снимает отметку

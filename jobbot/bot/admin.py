@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 from datetime import datetime
 from html import escape
@@ -12,7 +13,8 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, Message
 
-from ..db import Database
+from ..db import Database, now
+from ..feeds import RECOMMENDED, FeedError, check_feed
 from ..maintenance import send_backup
 from ..reader import ChatInfo, Reader, ReaderError
 from ..sender import Sender
@@ -35,18 +37,23 @@ class AddSource(StatesGroup):
     waiting = State()
 
 
+class AddFeed(StatesGroup):
+    waiting = State()
+
+
 def fmt_time(ts: int) -> str:
     return datetime.fromtimestamp(ts).strftime("%d.%m %H:%M")
 
 
 # ---------- меню ----------
 @router.message(Command("admin"))
-@router.message(F.text == kb.BTN_ADMIN)
+@router.message(F.text.in_({kb.BTN_ADMIN, kb.OLD_ADMIN}))
 async def admin_menu(message: Message, state: FSMContext) -> None:
     await state.clear()
     await message.answer(
         "<b>Админка</b>\nКоманды: /groups, /mygroups, /addgroup &lt;ссылка&gt;, /delgroup &lt;ID&gt;, "
-        "/invite, /users, /deluser &lt;ID&gt;, /stats, /backup", reply_markup=kb.admin_menu())
+        "/suggest (новые группы), /feeds (сайты), /invite, /users, /deluser &lt;ID&gt;, /stats, /backup",
+        reply_markup=kb.admin_menu())
 
 
 # ---------- группы-источники ----------
@@ -384,7 +391,11 @@ async def stats_text(db: Database, reader: Reader, sender: Sender, service: Vaca
         f"Запросов к AI: {c.get('ai_calls', 0)}, неудачных: {c.get('ai_failed', 0)}, "
         f"отсеяно неподходящих: {c.get('ai_filtered', 0)}, помечено «мошенничество»: {c.get('scam_flagged', 0)}, "
         f"нажатий «Не то»: {c.get('dislikes', 0)}, распознано картинок: {c.get('ocr_done', 0)}, "
-        f"отложено на утро (тихие часы): {c.get('quiet_held', 0)}",
+        f"отложено на утро (тихие часы): {c.get('quiet_held', 0)}, отсеяно по зарплате: {c.get('salary_filtered', 0)}",
+        f"Подготовок к собеседованию: {c.get('preps', 0)}, советов по резюме: {c.get('resume_tips', 0)}, "
+        f"вопросов «Ответили?»: {c.get('followups_sent', 0)}",
+        f"Вакансий с сайтов: {c.get('feed_items', 0)} (пропущено «только США/Европа»: "
+        f"{c.get('feed_region_skipped', 0)})",
         f"Последняя копия базы: {fmt_time(last_backup) if last_backup else 'ещё не было'}",
         "",
         "<b>Когда бот был онлайн</b> (последние запуски):",
@@ -405,6 +416,167 @@ async def cb_stats(call: CallbackQuery, db: Database, reader: Reader, sender: Se
                    service: VacancyService, settings) -> None:
     await call.answer()
     await call.message.answer(await stats_text(db, reader, sender, service, settings))
+
+
+# ---------- 🧭 новые группы: найдены по ссылкам и пересылкам ----------
+KINDS_RU = {"channel": "канал", "group": "группа"}
+SUGGEST_LIMIT = 6
+
+
+async def suggest_view(db: Database, reader: Reader) -> tuple[str, object]:
+    """Проверяет лучших кандидатов через Telegram (канал/группа/человек) и показывает только группы."""
+    checked = 0
+    for _ in range(3):                                       # люди и боты отсеиваются — доберём ещё
+        fresh = [c for c in await db.list_candidates(SUGGEST_LIMIT * 2) if not c["checked_at"]]
+        if not fresh or checked >= SUGGEST_LIMIT * 2:
+            break
+        for c in fresh[:SUGGEST_LIMIT]:
+            info = await reader.describe(c["username"])
+            checked += 1
+            status = "new" if info["kind"] in ("channel", "group") else "skip"
+            await db.update_candidate(c["username"], status=status, kind=info["kind"], title=info["title"][:80],
+                                      members=info["members"], checked_at=now())
+    rows = [c for c in await db.list_candidates(SUGGEST_LIMIT) if c["kind"] in ("channel", "group")]
+    if not rows:
+        return ("🧭 <b>Новые группы</b>\n\nПока ничего нового. Я запоминаю, на какие группы ссылаются вакансии "
+                "и откуда их пересылают, — загляните через пару дней.", None)
+    lines = ["🧭 <b>Новые группы с вакансиями</b>",
+             "Нашёл по ссылкам и пересылкам в ваших группах. «➕» — аккаунт-читатель вступит в группу "
+             "и бот начнёт её читать; «✖️» — больше не предлагать.", ""]
+    buttons = []
+    for i, c in enumerate(rows, 1):
+        members = f" · {c['members']:,} участн.".replace(",", " ") if c["members"] else ""
+        lines.append(f"{i}. <a href=\"https://t.me/{c['username']}\">{escape(c['title'] or c['username'])}</a> — "
+                     f"{KINDS_RU.get(c['kind'], c['kind'])}{members}\n"
+                     f"    ссылок: {c['mentions']}, пересылок: {c['forwards']}")
+        buttons.append([(f"➕ {i}. {(c['title'] or c['username'])[:28]}", f"cand:j:{c['username']}"),
+                        ("✖️", f"cand:h:{c['username']}")])
+    return "\n".join(lines), kb.inline(buttons)
+
+
+@router.message(Command("suggest"))
+async def cmd_suggest(message: Message, db: Database, reader: Reader) -> None:
+    try:
+        text, markup = await suggest_view(db, reader)
+    except ReaderError as e:
+        return await message.answer(f"❌ {escape(str(e))}")
+    await message.answer(text, reply_markup=markup, disable_web_page_preview=True)
+
+
+@router.callback_query(F.data == "adm:suggest")
+async def cb_suggest(call: CallbackQuery, db: Database, reader: Reader) -> None:
+    await call.answer("Проверяю группы…")
+    try:
+        text, markup = await suggest_view(db, reader)
+    except ReaderError as e:
+        return await call.message.answer(f"❌ {escape(str(e))}")
+    await call.message.answer(text, reply_markup=markup, disable_web_page_preview=True)
+
+
+@router.callback_query(F.data.startswith("cand:"))
+async def cb_candidate(call: CallbackQuery, db: Database, reader: Reader) -> None:
+    _, act, username = call.data.split(":", 2)
+    if act == "h":
+        await db.update_candidate(username, status="hidden")
+        await call.answer("Больше не предложу")
+    else:
+        try:
+            info = await reader.join(username)
+        except ReaderError as e:
+            return await call.answer(str(e)[:190], show_alert=True)
+        await db.update_candidate(username, status="added")
+        await call.answer("✅ Вступил и добавил")
+        await call.message.answer(await add_source(reader, db, info))
+    try:
+        text, markup = await suggest_view(db, reader)
+        await call.message.edit_text(text, reply_markup=markup, disable_web_page_preview=True)
+    except Exception:
+        pass
+
+
+# ---------- 🌐 сайты (RSS) ----------
+async def feeds_view(db: Database) -> tuple[str, object]:
+    feeds = await db.list_feeds()
+    lines = ["🌐 <b>Сайты с вакансиями</b> (RSS-ленты)",
+             "Бот читает их раз в полчаса. Подходят только удалённые вакансии, доступные из Казахстана "
+             "(«только США» и т.п. пропускаются). hh.kz подключить нельзя: он закрыл доступ без регистрации.", ""]
+    buttons = []
+    if not feeds:
+        lines.append("Пока ни одного сайта.")
+    for f in feeds:
+        status = (f"⚠️ {escape(f['last_error'])}" if f["last_error"]
+                  else f"✅ проверено {fmt_time(f['last_ok'])}" if f["last_ok"] else "⏳ ещё не проверялся")
+        lines.append(f"• <b>{escape(f['title'] or f['url'])}</b> — новых вакансий: {f['items']}\n   {status}")
+        buttons.append([(f"🗑 {(f['title'] or f['url'])[:35]}", f"fd:del:{f['id']}")])
+    buttons.append([("⭐ Рекомендованные", "fd:rec"), ("➕ Своя RSS-ссылка", "fd:add")])
+    return "\n".join(lines), kb.inline(buttons)
+
+
+@router.message(Command("feeds"))
+async def cmd_feeds(message: Message, state: FSMContext, db: Database) -> None:
+    await state.clear()
+    text, markup = await feeds_view(db)
+    await message.answer(text, reply_markup=markup, disable_web_page_preview=True)
+
+
+@router.callback_query(F.data == "adm:feeds")
+async def cb_feeds(call: CallbackQuery, db: Database) -> None:
+    await call.answer()
+    text, markup = await feeds_view(db)
+    await call.message.answer(text, reply_markup=markup, disable_web_page_preview=True)
+
+
+@router.callback_query(F.data.startswith("fd:del:"))
+async def cb_feed_del(call: CallbackQuery, db: Database) -> None:
+    await db.delete_feed(int(call.data.split(":")[2]))
+    await call.answer("Сайт убран")
+    text, markup = await feeds_view(db)
+    with contextlib.suppress(Exception):
+        await call.message.edit_text(text, reply_markup=markup, disable_web_page_preview=True)
+
+
+@router.callback_query(F.data == "fd:rec")
+async def cb_feed_rec(call: CallbackQuery, db: Database) -> None:
+    have = {f["url"] for f in await db.list_feeds()}
+    rows = [[(f"➕ {name}", f"fd:r:{i}")] for i, (name, url) in enumerate(RECOMMENDED) if url not in have]
+    await call.answer()
+    if not rows:
+        return await call.message.answer("Все рекомендованные сайты уже подключены 👍")
+    await call.message.answer("⭐ <b>Рекомендованные ленты</b> (удалённая работа в IT, на английском):",
+                              reply_markup=kb.inline(rows))
+
+
+@router.callback_query(F.data.startswith("fd:r:"))
+async def cb_feed_add_rec(call: CallbackQuery, db: Database) -> None:
+    name, url = RECOMMENDED[int(call.data.split(":")[2])]
+    ok = await db.add_feed(url, name)
+    await call.answer("✅ Подключено — первые вакансии в течение получаса" if ok else "Уже подключено")
+    with contextlib.suppress(Exception):
+        await call.message.delete()
+
+
+@router.callback_query(F.data == "fd:add")
+async def cb_feed_add(call: CallbackQuery, state: FSMContext) -> None:
+    await call.answer()
+    await state.set_state(AddFeed.waiting)
+    await call.message.answer("Пришлите ссылку на RSS или Atom-ленту с вакансиями (обычно заканчивается на "
+                              "<code>.rss</code>, <code>/feed</code> или <code>.xml</code>).")
+
+
+@router.message(AddFeed.waiting, F.text & ~F.text.in_(kb.MENU_TEXTS))
+async def feed_add_text(message: Message, state: FSMContext, db: Database) -> None:
+    url = message.text.strip()
+    if not url.startswith(("http://", "https://")):
+        return await message.answer("Нужна ссылка, которая начинается с https://")
+    await message.answer("Проверяю ленту…")
+    try:
+        title, n = await check_feed(url)
+    except FeedError as e:
+        return await message.answer(f"❌ Не получилось: {escape(str(e))}. Пришлите другую ссылку или /admin.")
+    await state.clear()
+    ok = await db.add_feed(url, title)
+    await message.answer(f"✅ Подключил «{escape(title)}» (в ленте сейчас {n} записей)." if ok
+                         else "Эта лента уже подключена.")
 
 
 # ---------- резервная копия ----------

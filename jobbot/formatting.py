@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 
 from .db import Source, StoredMessage
 from .filters import UserFilter, match
+from .salary import salary_of
 
 if TYPE_CHECKING:
     from .ai import Analysis
@@ -68,7 +69,12 @@ def ai_lines(info: "Analysis | None", score: tuple[int, str] | None) -> list[str
         lines.append(f"🤖 {escape(info.summary)}")
     tags = [escape(t) for t in info.tags()]
     if info.salary:
-        tags.append(f"💰 {escape(info.salary)}")
+        money = f"💰 {escape(info.salary)}"
+        if (info.currency or "KZT") != "KZT" or info.salary_period not in ("", "month"):
+            sal = salary_of(info)
+            if sal:
+                money += f" ({sal.short()} в мес.)"
+        tags.append(money)
     if tags:
         lines.append("🏷 " + " · ".join(tags))
     if score is not None:
@@ -86,13 +92,18 @@ def render_vacancy(m: StoredMessage, source: Source | None, flt: UserFilter,
     res = match(text, flt)  # пересчитываем места на сокращённом тексте
     title = escape(source.title if source else "Группа")
     username = source.username if source else None
-    link = message_link(m.chat_id, m.message_id, username)
-    group = f'<a href="https://t.me/{username}">{title}</a>' if username else title
-    post = f' · <a href="{link}">пост</a>' if link else ""
+    if m.url:      # вакансия с сайта: ссылка ведёт на сайт-источник
+        link = m.url
+        group, post = title, f' · <a href="{link}">вакансия на сайте</a>'
+    else:
+        link = message_link(m.chat_id, m.message_id, username)
+        group = f'<a href="https://t.me/{username}">{title}</a>' if username else title
+        post = f' · <a href="{link}">пост</a>' if link else ""
     header = f"📌 <b>{group}</b>{post} · {format_date(m.date)}"
     extra = ai_lines(info, score)
     if extra:
         header += "\n" + "\n".join(extra)
     body = highlight(text, res.spans)
-    note = "\n\n🔒 <i>Оригинал откроется только у участников группы</i>" if link and not username else ""
+    note = ("\n\n🔒 <i>Оригинал откроется только у участников группы</i>"
+            if link and not username and not m.url else "")
     return f"{header}\n\n{body}{note}", link

@@ -12,13 +12,15 @@ BTN_PAUSE = "⏸ Пауза"
 BTN_RESUME = "▶️ Возобновить"
 BTN_RECENT = "🔎 Что нашлось за последние дни"
 BTN_HELP = "❓ Помощь"
-BTN_ADMIN = "⚙️ Админ"
+BTN_ADMIN = "🛠 Админ"
 BTN_PROFILE = "🧠 Мой профиль"
 BTN_SAVED = "⭐ Сохранённые"
 BTN_APPLIED = "✅ Мои отклики"
-BTN_NOTIFY = "🔔 Уведомления"
+BTN_NOTIFY = "⚙️ Настройки"
+OLD_NOTIFY = "🔔 Уведомления"          # старые названия кнопок — у кого меню ещё не обновилось
+OLD_ADMIN = "⚙️ Админ"
 MENU_TEXTS = {BTN_FILTERS, BTN_ADD, BTN_DEL, BTN_PAUSE, BTN_RESUME, BTN_RECENT, BTN_HELP, BTN_ADMIN,
-              BTN_PROFILE, BTN_SAVED, BTN_APPLIED, BTN_NOTIFY}
+              BTN_PROFILE, BTN_SAVED, BTN_APPLIED, BTN_NOTIFY, OLD_NOTIFY, OLD_ADMIN}
 
 KIND_NAMES = {
     INCLUDE: "🔍 Искать",
@@ -61,7 +63,8 @@ def vacancy_kb(link: str | None, chat_id: int, message_id: int, draft: bool = Fa
         rows.append([InlineKeyboardButton(text="🔗 Открыть оригинал", url=link)])
     if draft:
         rows.append([InlineKeyboardButton(text="✍️ Отклик", callback_data=f"v:d:{ref}"),
-                     InlineKeyboardButton(text="🇬🇧 Отклик на English", callback_data=f"v:e:{ref}")])
+                     InlineKeyboardButton(text="🇬🇧 English", callback_data=f"v:e:{ref}"),
+                     InlineKeyboardButton(text="🎤 Интервью", callback_data=f"v:p:{ref}")])
     second = [InlineKeyboardButton(text="✅ Откликнулся ✔️" if applied else "✅ Откликнулся",
                                    callback_data=f"v:a:{ref}")]
     if saved:
@@ -73,12 +76,43 @@ def vacancy_kb(link: str | None, chat_id: int, message_id: int, draft: bool = Fa
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def notify_kb(quiet: bool, digest: bool, q_from: int, q_to: int, d_hour: int) -> InlineKeyboardMarkup:
-    on, off = "✅", "⬜️"
+def settings_kb(user, q_from: int, q_to: int, d_hour: int, w_hour: int) -> InlineKeyboardMarkup:
+    """⚙️ Настройки: что включено — с галочкой. user — db.User."""
+    def mark(on: bool) -> str:
+        return "✅" if on else "⬜️"
+    from ..salary import fmt_kzt
+    money = fmt_kzt(user.min_salary) if user.min_salary else "не задана"
     return inline([
-        [(f"{on if quiet else off} Тихие часы {q_from:02d}:00–{q_to:02d}:00", "nt:quiet")],
-        [(f"{on if digest else off} Утренний топ-5 в {d_hour:02d}:00", "nt:digest")],
+        [(f"{mark(user.quiet)} Тихие часы {q_from:02d}:00–{q_to:02d}:00", "nt:quiet")],
+        [(f"{mark(user.digest)} Утренний топ-5 в {d_hour:02d}:00", "nt:digest")],
+        [(f"{mark(user.weekly)} Итоги недели (вс, {w_hour:02d}:00)", "nt:weekly")],
+        [(f"{mark(user.remind)} Спрашивать «Ответили?» об откликах", "nt:remind")],
+        [(f"💰 Зарплата не ниже: {money}", "nt:salary")],
     ])
+
+
+def followup_kb(chat_id: int, message_id: int, stage: str) -> InlineKeyboardMarkup:
+    """Под вопросом «Ответили?» / «Как прошло собеседование?»."""
+    ref = f"{chat_id}:{message_id}"
+    if stage == "interview":
+        return inline([
+            [("🎉 Оффер!", f"f:o:{ref}"), ("❌ Отказ", f"f:r:{ref}")],
+            [("⏳ Ещё жду ответа", f"f:w:{ref}")],
+        ])
+    return inline([
+        [("🎤 Позвали на собеседование", f"f:i:{ref}")],
+        [("❌ Отказ", f"f:r:{ref}"), ("🤷 Не ответили", f"f:s:{ref}")],
+        [("⏰ Спросить через 3 дня", f"f:l:{ref}")],
+    ])
+
+
+def weekly_kb(tips: bool, top: bool) -> InlineKeyboardMarkup | None:
+    rows = []
+    if top:
+        rows.append([("🏆 Лучшие за неделю", "wk:top")])
+    if tips:
+        rows.append([("🧩 Чего мне не хватает? (советы по резюме)", "cv:tips")])
+    return inline(rows) if rows else None
 
 
 def choose_kind() -> InlineKeyboardMarkup:
@@ -90,5 +124,6 @@ def admin_menu() -> InlineKeyboardMarkup:
         [("📚 Группы-источники", "adm:sources"), ("➕ Добавить группу", "adm:addsrc")],
         [("👥 Выбрать из моих групп", "adm:mygroups:0")],
         [("🎟 Создать приглашение", "adm:invite"), ("🙋 Пользователи", "adm:users")],
+        [("🧭 Новые группы", "adm:suggest"), ("🌐 Сайты", "adm:feeds")],
         [("📊 Статистика", "adm:stats"), ("💾 Копия базы", "adm:backup")],
     ])
