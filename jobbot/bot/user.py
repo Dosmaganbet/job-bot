@@ -14,7 +14,8 @@ from aiogram.types import CallbackQuery, Message
 
 from ..ai import AIUnavailable
 from ..config import Settings
-from ..db import Database, User
+from ..db import Database, User, now
+from ..salary import fmt_kzt, parse_amount
 from ..filters import EXCLUDE, INCLUDE, KINDS, REQUIRED, clean_words, UserFilter
 from ..service import VacancyService
 from . import keyboards as kb
@@ -46,6 +47,10 @@ class ProfileSetup(StatesGroup):
 
 
 class About(StatesGroup):
+    waiting = State()
+
+
+class SalaryInput(StatesGroup):
     waiting = State()
 
 
@@ -438,6 +443,8 @@ async def profile_menu(message: Message, state: FSMContext, me: User, service: V
     text = (f"<b>🧠 Мой профиль</b>\n\n<b>Кого ищу:</b> {escape(me.profile) or '— не задано'}\n"
             f"<b>О себе</b> (для откликов): {escape(me.about) or '— не заполнено'}\n\n{ai}")
     rows = [[("✏️ Кого ищу", "prof:edit"), ("🙋 О себе", "about:edit")]]
+    if service.ai_on:
+        rows.append([("🧩 Советы по резюме: чего не хватает", "cv:tips")])
     if me.profile:
         rows.append([("🧹 Выключить AI-проверку", "prof:clear")])
     await message.answer(text, reply_markup=kb.inline(rows))
@@ -464,7 +471,10 @@ async def about_text(message: Message, state: FSMContext, db: Database, me: User
         m = await db.get_message(chat_id, message_id)
         if m:
             me = await db.get_user(me.id)
-            await make_draft(message, me, m, service, db, data.get("lang", "auto"))
+            if data.get("lang") == "prep":
+                await make_prep(message, me, m, service)
+            else:
+                await make_draft(message, me, m, service, db, data.get("lang", "auto"))
 
 
 # ---------- кнопки под вакансией ----------
@@ -501,6 +511,39 @@ async def make_draft(message: Message, me: User, m, service: VacancyService, db:
                          "<i>Нажмите на текст — он скопируется. Отправили? Жмите «✅ Откликнулся» под вакансией.</i>")
 
 
+def render_prep(title: str, d: dict) -> str:
+    lines = [f"🎤 <b>Подготовка к собеседованию</b>\n{escape(title)}", ""]
+    for i, q in enumerate(d["questions"], 1):
+        lines.append(f"<b>{i}. {escape(q['q'])}</b>")
+        if q.get("ru"):
+            lines.append(f"<i>{escape(q['ru'])}</i>")
+        if q.get("a"):
+            lines.append(f"💬 <code>{escape(q['a'])}</code>")
+        if q.get("tip"):
+            lines.append(f"💡 {escape(q['tip'])}")
+        lines.append("")
+    if d.get("ask"):
+        lines.append("❓ <b>Что спросить у работодателя:</b>")
+        lines += [f"• {escape(x)}" for x in d["ask"]]
+        lines.append("")
+    if d.get("review"):
+        lines.append("📚 <b>Что повторить:</b> " + "; ".join(escape(x) for x in d["review"]))
+    lines.append("\n<i>Ответы — заготовки: проговорите их вслух 2–3 раза и поменяйте под себя. "
+                 "[В скобках] — то, что нужно вставить своё.</i>")
+    text = "\n".join(lines)
+    return text if len(text) < 4000 else text[:3990] + "…"
+
+
+async def make_prep(message: Message, me: User, m, service: VacancyService) -> None:
+    await typing(message)
+    try:
+        d = await service.ai.interview_prep(m.text, me.about)
+    except (AIUnavailable, ValueError):
+        return await message.answer("AI сейчас перегружен 😕 Попробуйте через пару минут.")
+    await service.db.incr("preps")
+    await message.answer(render_prep(await service.title_of(m), d))
+
+
 @router.callback_query(F.data.startswith("v:"))
 async def vacancy_action(call: CallbackQuery, state: FSMContext, db: Database, me: User,
                          service: VacancyService) -> None:
@@ -513,7 +556,8 @@ async def vacancy_action(call: CallbackQuery, state: FSMContext, db: Database, m
         if await db.get_message(chat_id, message_id) is None:
             return await call.answer("Эта вакансия уже удалена из базы (старше 30 дней).", show_alert=True)
         on = await db.toggle_applied(me.id, chat_id, message_id)
-        await call.answer("✅ Отмечено! Список — в «✅ Мои отклики»" if on else "Отметка снята")
+        await call.answer("✅ Отмечено! Через 6 дней спрошу, ответили ли. Список — в «✅ Мои отклики»"
+                          if on else "Отметка снята")
         markup = call.message.reply_markup if call.message else None
         if markup:   # перекрашиваем кнопку, остальные оставляем как были
             for row in markup.inline_keyboard:
@@ -540,8 +584,8 @@ async def vacancy_action(call: CallbackQuery, state: FSMContext, db: Database, m
             return await call.answer("👌 Понял, такие буду присылать реже")
         return await call.answer("👌 Понял. Чтобы такие не приходили: добавьте слово в «🚫 Исключить» или "
                                  "опишите себя в «🧠 Мой профиль» — AI начнёт отсеивать лишнее.", show_alert=True)
-    if act in ("d", "e"):
-        lang = "en" if act == "e" else "auto"
+    if act in ("d", "e", "p"):
+        lang = {"e": "en", "p": "prep"}.get(act, "auto")
         if not service.ai_on:
             return await call.answer("AI в этом боте не включён администратором", show_alert=True)
         if not me.about:
@@ -551,6 +595,9 @@ async def vacancy_action(call: CallbackQuery, state: FSMContext, db: Database, m
             return await call.message.answer(ABOUT_ASK)
         if not _draft_allowed(me.id):
             return await call.answer(f"На сегодня лимит черновиков ({DRAFTS_PER_DAY}) исчерпан", show_alert=True)
+        if act == "p":
+            await call.answer("🎤 Готовлю вопросы…")
+            return await make_prep(call.message, me, m, service)
         await call.answer("✍️ Пишу черновик…")
         return await make_draft(call.message, me, m, service, db, lang)
     await call.answer()
@@ -574,32 +621,175 @@ async def applied_list(message: Message, state: FSMContext, me: User, service: V
                              "Так видно, куда вы уже писали и когда, и вы не напишете дважды.")
 
 
-def notify_text(me: User, settings: Settings) -> str:
-    return ("🔔 <b>Уведомления</b>\n\n"
-            f"<b>Тихие часы</b> ({settings.quiet_start:02d}:00–{settings.quiet_end:02d}:00): ночью бот молчит, "
-            "а утром присылает всё найденное одной пачкой.\n"
-            f"<b>Утренний топ-5</b> (в {settings.digest_hour:02d}:00): 5 лучших вакансий за сутки по оценке AI — "
-            "если что-то пропустили. Нужен заполненный «🧠 Мой профиль».\n\nНажмите, чтобы включить или выключить:")
+def settings_text(me: User, settings: Settings) -> str:
+    salary = fmt_kzt(me.min_salary) if me.min_salary else "не задана"
+    return ("⚙️ <b>Настройки</b>\n\n"
+            f"🌙 <b>Тихие часы</b> {settings.quiet_start:02d}:00–{settings.quiet_end:02d}:00 — ночью не бужу, "
+            "утром присылаю всё одной пачкой.\n"
+            f"🏆 <b>Утренний топ-5</b> в {settings.digest_hour:02d}:00 — лучшее за сутки по оценке AI "
+            "(нужен «🧠 Мой профиль»).\n"
+            f"📊 <b>Итоги недели</b> в воскресенье, {settings.weekly_hour:02d}:00 — сколько вакансий и откликов, "
+            "какие навыки просят чаще всего, средняя зарплата.\n"
+            "⏰ <b>«Ответили?»</b> — через 6 дней после «✅ Откликнулся» спрошу, чем закончилось.\n"
+            f"💰 <b>Зарплата не ниже:</b> {salary} — вакансии с меньшей зарплатой не присылаю "
+            "(где зарплата не указана — присылаю).\n\nНажмите, чтобы включить или выключить:")
 
 
-@router.message(F.text == kb.BTN_NOTIFY)
-async def notify_menu(message: Message, state: FSMContext, me: User, settings: Settings) -> None:
+def settings_markup(me: User, settings: Settings):
+    return kb.settings_kb(me, settings.quiet_start, settings.quiet_end, settings.digest_hour, settings.weekly_hour)
+
+
+@router.message(F.text.in_({kb.BTN_NOTIFY, kb.OLD_NOTIFY}))
+@router.message(Command("settings"))
+async def settings_menu(message: Message, state: FSMContext, me: User, settings: Settings) -> None:
     await state.clear()
-    await message.answer(notify_text(me, settings), reply_markup=kb.notify_kb(
-        me.quiet, me.digest, settings.quiet_start, settings.quiet_end, settings.digest_hour))
+    await message.answer(settings_text(me, settings), reply_markup=settings_markup(me, settings))
 
 
-@router.callback_query(F.data.in_({"nt:quiet", "nt:digest"}))
-async def notify_toggle(call: CallbackQuery, db: Database, me: User, settings: Settings) -> None:
+@router.callback_query(F.data.in_({"nt:quiet", "nt:digest", "nt:weekly", "nt:remind"}))
+async def settings_toggle(call: CallbackQuery, db: Database, me: User, settings: Settings) -> None:
     flag = call.data.split(":")[1]
     value = not getattr(me, flag)
     await db.set_flag(me.id, flag, value)
-    quiet = value if flag == "quiet" else me.quiet
-    digest = value if flag == "digest" else me.digest
+    setattr(me, flag, value)
     await call.answer("Включено ✅" if value else "Выключено")
     with contextlib.suppress(Exception):
-        await call.message.edit_reply_markup(reply_markup=kb.notify_kb(
-            quiet, digest, settings.quiet_start, settings.quiet_end, settings.digest_hour))
+        await call.message.edit_reply_markup(reply_markup=settings_markup(me, settings))
+
+
+@router.callback_query(F.data == "nt:salary")
+async def salary_ask(call: CallbackQuery, state: FSMContext, me: User) -> None:
+    await call.answer()
+    await state.set_state(SalaryInput.waiting)
+    now_txt = f"Сейчас: {fmt_kzt(me.min_salary)}.\n" if me.min_salary else ""
+    await call.message.answer(f"💰 {now_txt}Напишите минимальную зарплату в тенге в месяц, например "
+                              "<code>250000</code> или <code>250к</code>.\n"
+                              "Вакансии с зарплатой ниже не будут приходить, а где зарплата не указана — "
+                              "будут. Доллары и рубли я пересчитываю в тенге примерно.\n\n"
+                              "<code>0</code> — убрать ограничение.")
+
+
+@router.message(SalaryInput.waiting, WORDS)
+async def salary_set(message: Message, state: FSMContext, db: Database, me: User, settings: Settings) -> None:
+    amount = parse_amount(message.text)
+    if amount is None:
+        return await message.answer("Не понял сумму 🙂 Напишите числом, например <code>300000</code> или "
+                                    "<code>300к</code>. <code>0</code> — убрать ограничение.")
+    await state.clear()
+    await db.set_min_salary(me.id, amount)
+    me.min_salary = amount
+    await message.answer(f"✅ Зарплата не ниже {fmt_kzt(amount)}" if amount else "✅ Ограничение по зарплате убрано",
+                         reply_markup=settings_markup(me, settings))
+
+
+# ---------- «Ответили?» по откликам ----------
+FOLLOWUP_REPLIES = {
+    "i": ("interview", "🎤 Поздравляю, вас позвали на собеседование! Нажмите «🎤 Интервью» под вакансией (или кнопку ниже) — "
+                       "дам вероятные вопросы и ответы. Через неделю спрошу, как прошло."),
+    "o": ("offer", "🎉 Оффер! Поздравляю, это результат вашей работы."),
+    "r": ("rejected", "Отказ — это нормальная часть поиска, у всех их много. Двигаемся дальше 💪"),
+    "s": ("silent", "Понял. Многие компании просто не отвечают — это не про вас. Пишите дальше."),
+}
+
+
+@router.callback_query(F.data.startswith("f:"))
+async def followup_answer(call: CallbackQuery, db: Database, me: User, service: VacancyService) -> None:
+    try:
+        _, code, chat_id, message_id = call.data.split(":")
+        chat_id, message_id = int(chat_id), int(message_id)
+    except ValueError:
+        return await call.answer()
+    if not await db.is_applied(me.id, chat_id, message_id):
+        await call.answer("Отметка «Откликнулся» уже снята", show_alert=True)
+        with contextlib.suppress(Exception):
+            await call.message.edit_reply_markup(reply_markup=None)
+        return
+    t = now()
+    if code in ("l", "w"):
+        days = 3 if code == "l" else 5
+        await db.snooze(me.id, chat_id, message_id, t + days * 86400)
+        reply = f"⏰ Хорошо, спрошу через {days} дня." if days < 5 else f"⏳ Хорошо, спрошу через {days} дней."
+    elif code in FOLLOWUP_REPLIES:
+        stage, reply = FOLLOWUP_REPLIES[code]
+        await db.set_stage(me.id, chat_id, message_id, stage, t + 7 * 86400 if stage == "interview" else 0)
+        await db.incr(f"stage_{stage}")
+    else:
+        return await call.answer()
+    await call.answer("Записал ✅")
+    markup = None
+    if code == "i" and service.ai_on:
+        markup = kb.inline([[("🎤 Подготовиться к собеседованию", f"v:p:{chat_id}:{message_id}")]])
+    with contextlib.suppress(Exception):
+        await call.message.edit_text(f"{call.message.html_text}\n\n<b>{escape(reply)}</b>", reply_markup=markup)
+
+
+@router.callback_query(F.data == "ap:review")
+async def applied_review(call: CallbackQuery, me: User, service: VacancyService) -> None:
+    n = await service.review_applied(me.id)
+    await call.answer(f"Задаю вопросы по {n} откликам 👇" if n else "Все отклики уже с итогом 👍")
+
+
+# ---------- недельный отчёт и советы по резюме ----------
+@router.callback_query(F.data == "wk:top")
+async def week_top(call: CallbackQuery, me: User, service: VacancyService) -> None:
+    top = await service.week_top(me.id)
+    if not top:
+        return await call.answer("За неделю оценённых вакансий нет", show_alert=True)
+    await call.answer()
+    lines = ["🏆 <b>Лучшие вакансии недели</b>", ""]
+    for i, (m, score, reason) in enumerate(top, 1):
+        title = escape(await service.title_of(m))
+        link = await service._link(m)
+        name = f'<a href="{link}">{title}</a>' if link else title
+        applied = " · ✅ вы откликнулись" if await service.db.is_applied(me.id, m.chat_id, m.message_id) else ""
+        lines.append(f"{i}. 🎯 {score}/10 — {name}{applied}")
+        if reason:
+            lines.append(f"    <i>{escape(reason[:150])}</i>")
+    await call.message.answer("\n".join(lines))
+
+
+def render_tips(d: dict, skills: list[tuple[str, int]], total: int) -> str:
+    lines = ["🧩 <b>Чего не хватает в «О себе»</b>", f"<i>По {total} подходящим вам вакансиям за 30 дней</i>", ""]
+    if skills:
+        lines.append("🛠 Чаще всего просят: " + ", ".join(f"{escape(n)} · {c}" for n, c in skills[:8]))
+    if d.get("have"):
+        lines.append("✅ У вас уже есть: " + ", ".join(escape(x) for x in d["have"]))
+    if d.get("missing"):
+        lines += ["", "📌 <b>Чего не хватает (по частоте):</b>"]
+        for x in d["missing"]:
+            cnt = f" — в {x['count']} вак." if x.get("count") else ""
+            lines.append(f"• <b>{escape(x['skill'])}</b>{cnt}" + (f"\n   {escape(x['how'])}" if x.get("how") else ""))
+    if d.get("tips"):
+        lines += ["", "💡 <b>Советы:</b>"] + [f"• {escape(x)}" for x in d["tips"]]
+    if d.get("about_fix"):
+        lines += ["", "✍️ <b>«О себе» можно написать так</b> (только ваши факты, нажмите — скопируется):",
+                  f"<code>{escape(d['about_fix'])}</code>",
+                  "Если согласны — «🧠 Мой профиль» → «🙋 О себе» и вставьте."]
+    text = "\n".join(lines)
+    return text if len(text) < 4000 else text[:3990] + "…"
+
+
+@router.callback_query(F.data == "cv:tips")
+async def resume_tips(call: CallbackQuery, me: User, service: VacancyService) -> None:
+    if not service.ai_on:
+        return await call.answer("AI в этом боте не включён", show_alert=True)
+    if not me.about:
+        return await call.answer("Сначала заполните «🙋 О себе» в «🧠 Мой профиль» — сравнивать будет не с чем.",
+                                 show_alert=True)
+    st = await service.week_stats(me.id, 30)
+    if st["total"] < 5 or not st["skills"]:
+        return await call.answer("Пока мало данных: нужно хотя бы 5 присланных вакансий за месяц. "
+                                 "Загляните через несколько дней.", show_alert=True)
+    if not _draft_allowed(me.id):
+        return await call.answer(f"На сегодня лимит запросов к AI ({DRAFTS_PER_DAY}) исчерпан", show_alert=True)
+    await call.answer("🧩 Сравниваю с вакансиями…")
+    await typing(call.message)
+    try:
+        d = await service.ai.resume_tips(me.about, me.profile, st["skills"], st["total"], st["samples"])
+    except (AIUnavailable, ValueError):
+        return await call.message.answer("AI сейчас перегружен 😕 Попробуйте через пару минут.")
+    await service.db.incr("resume_tips")
+    await call.message.answer(render_tips(d, st["skills"], st["total"]))
 
 
 @router.message(F.text)

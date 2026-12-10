@@ -9,17 +9,19 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 from html import escape
 
 from .ai import AIUnavailable, Analysis, ProfileCtx, SmartAI
-from .bot.keyboards import vacancy_kb
-from .db import Database, StoredMessage, User, now
+from .bot.keyboards import followup_kb, vacancy_kb, weekly_kb
+from .db import Database, StoredMessage, User, is_feed, now
 from .filters import UserFilter, match
 from .formatting import message_link, render_vacancy
+from .salary import fmt_kzt, median_kzt, salary_of
 from .sender import Outgoing, Sender
 from .textutil import Fingerprint, dedup_key, fingerprint, near_duplicate, tokenize
 
@@ -33,6 +35,23 @@ BATCH_SIZE = 10          # сколько вакансий оценивать о
 BATCH_CALLS = 6          # ... и сколько таких запросов максимум за раз
 PROFILES_PER_CALL = 12   # сколько профилей проверять одним запросом к AI
 DUP_WINDOW = 7 * 86400   # почти одинаковые вакансии ищем среди сообщений за 7 дней
+
+
+def days_word(n: int) -> str:
+    if n % 10 == 1 and n % 100 != 11:
+        return "день"
+    if 2 <= n % 10 <= 4 and not 12 <= n % 100 <= 14:
+        return "дня"
+    return "дней"
+
+
+def funnel_line(f: dict[str, int]) -> str:
+    """«12 откликов → 4 ответили → 2 собеседования → 0 офферов»."""
+    total = f.get("total", 0)
+    answered = f.get("interview", 0) + f.get("offer", 0) + f.get("rejected", 0)
+    interviews = f.get("interview", 0) + f.get("offer", 0)
+    return (f"{total} откл. → {answered} ответили → {interviews} собесед. → {f.get('offer', 0)} офферов"
+            + (f" · без ответа: {f.get('silent', 0)}" if f.get("silent") else ""))
 
 
 def plural(n: int) -> str:
@@ -49,6 +68,11 @@ class Incoming:
     message_id: int
     date: int
     text: str
+    url: str | None = None      # у вакансий с сайтов — ссылка на вакансию
+
+
+STAGE_LABELS = {"": "⏳", "waiting": "⏳", "interview": "🎤", "offer": "🎉", "rejected": "❌", "silent": "🤷"}
+REMIND_FROM, REMIND_TO = 10, 21   # напоминания об откликах — только днём
 
 
 class DupIndex:
@@ -142,7 +166,7 @@ class VacancyService:
         key = dedup_key(text)
         fp = fingerprint(text)
         canon = self.dups.find(fp, key, inc.chat_id, inc.message_id)
-        m = StoredMessage(inc.chat_id, inc.message_id, inc.date, text, canon)
+        m = StoredMessage(inc.chat_id, inc.message_id, inc.date, text, canon, inc.url)
         state = await self.db.save_message(m)
         await self.db.update_source_progress(inc.chat_id, inc.message_id)
         if state == "new":
@@ -289,12 +313,24 @@ class VacancyService:
     async def _filter_by_ai(self, uid: int, items: list[StoredMessage], users: dict[int, User],
                             infos: dict[str, Analysis | None]) -> list[StoredMessage]:
         keep = []
+        user = users.get(uid)
         for m in items:
-            if self.passes_ai(users.get(uid), infos.get(m.text_hash)):
-                keep.append(m)
-            else:
+            info = infos.get(m.text_hash)
+            if not self.passes_ai(user, info):
                 await self.db.incr("ai_filtered")
+            elif not self.passes_salary(user, info, m.text):
+                await self.db.incr("salary_filtered")
+            else:
+                keep.append(m)
         return keep
+
+    @staticmethod
+    def passes_salary(user: User | None, info: Analysis | None, text: str) -> bool:
+        """«Не ниже X ₸»: отсекаем только вакансии, где зарплата указана и она ниже. Не указана — пропускаем."""
+        if not user or not user.min_salary:
+            return True
+        sal = salary_of(info, text)
+        return sal is None or sal.high >= user.min_salary
 
     async def deliver(self, msgs: list[StoredMessage], backlog: bool = False) -> int:
         """Разослать вакансии всем, кому они подходят. backlog=True — после простоя."""
@@ -401,18 +437,143 @@ class VacancyService:
         items = await self.db.list_applied(uid, limit)
         if not items:
             return 0
-        lines = [f"✅ <b>Мои отклики</b> — {len(items)}", ""]
-        for i, (m, at) in enumerate(items, 1):
+        f = await self.db.funnel(uid)
+        lines = [f"✅ <b>Мои отклики</b> — {f['total']}", funnel_line(f), ""]
+        for i, (m, at, stage) in enumerate(items, 1):
             title = escape(await self.title_of(m))
             link = await self._link(m)
             name = f'<a href="{link}">{title}</a>' if link else title
             when = time.strftime("%d.%m", time.gmtime(at + self.tz_offset * 3600))
-            lines.append(f"{i}. {when} — {name}")
-        lines += ["", "Чтобы убрать отметку — нажмите «✅ Откликнулся ✔️» под вакансией ещё раз."]
-        self.sender.put(Outgoing(uid, "\n".join(lines)))
+            lines.append(f"{STAGE_LABELS.get(stage, '⏳')} {when} — {name}")
+        lines += ["", "⏳ ждём ответа · 🎤 собеседование · 🎉 оффер · ❌ отказ · 🤷 не ответили",
+                  "Через 6 дней после отклика я сам спрошу, ответили ли вам. Убрать отметку — нажмите "
+                  "«✅ Откликнулся ✔️» под вакансией ещё раз."]
+        from .bot.keyboards import inline
+        markup = inline([[("✏️ Обновить статусы", "ap:review")]]) if any(st in ("", "interview")
+                                                                         for *_, st in items) else None
+        self.sender.put(Outgoing(uid, "\n".join(lines), markup=markup))
         return len(items)
 
+    # ---------- напоминания об откликах ----------
+    async def followup_message(self, uid: int, chat_id: int, message_id: int, stage: str, applied_at: int) -> bool:
+        m = await self.db.get_message(chat_id, message_id)
+        if m is None:
+            return False
+        title = escape(await self.title_of(m))
+        link = await self._link(m)
+        name = f'<a href="{link}">{title}</a>' if link else f"<b>{title}</b>"
+        days = max(1, (self.clock() - applied_at) // 86400)
+        if stage == "interview":
+            text = f"🎤 Как прошло собеседование?\n{name}"
+        else:
+            text = f"⏰ {days} {days_word(days)} назад вы откликнулись:\n{name}\n\nВам ответили?"
+        self.sender.put(Outgoing(uid, text, markup=followup_kb(chat_id, message_id, stage)))
+        return True
+
+    async def send_followups(self) -> int:
+        """Раз в несколько минут: спросить «Ответили?» по откликам, которым 6 дней (только днём)."""
+        if not REMIND_FROM <= self.local_hour() < REMIND_TO:
+            return 0
+        n = 0
+        for r in await self.db.due_followups(self.clock()):
+            await self.db.snooze(r["user_id"], r["chat_id"], r["message_id"], 0)   # спрашиваем один раз
+            if r["paused"] or not r["remind"]:
+                continue
+            if await self.followup_message(r["user_id"], r["chat_id"], r["message_id"], r["stage"], r["applied_at"]):
+                n += 1
+                await self.db.incr("followups_sent")
+        return n
+
+    async def review_applied(self, uid: int, limit: int = 10) -> int:
+        """«✏️ Обновить статусы»: задать вопрос по каждому отклику без итога."""
+        n = 0
+        for m, at, stage in await self.db.list_applied(uid, 50):
+            if stage in ("", "interview") and n < limit:
+                if await self.followup_message(uid, m.chat_id, m.message_id, stage, at):
+                    n += 1
+        return n
+
+    # ---------- недельный отчёт ----------
+    async def week_stats(self, uid: int, days: int = 7) -> dict:
+        since = self.clock() - days * 86400
+        rows = await self.db.sent_since(uid, since)
+        skills: Counter = Counter()
+        names: dict[str, str] = {}
+        salaries, sources = [], Counter()
+        good, samples = 0, []
+        for r in rows:
+            info = None
+            if r["ai"]:
+                try:
+                    info = Analysis.from_cache(json.loads(r["ai"]))
+                except (ValueError, TypeError):
+                    info = None
+            if info is not None and not info.is_vacancy:
+                continue
+            if r["score"] is not None and r["score"] >= 8:
+                good += 1
+            if info is not None:
+                for sk in info.skills:
+                    key = sk.strip().lower()
+                    skills[key] += 1
+                    names.setdefault(key, sk.strip())
+                if info.title or info.summary:
+                    samples.append(f"{info.title} — {info.summary}".strip(" —"))
+            sal = salary_of(info, r["text"] or "")
+            if sal:
+                salaries.append(sal.mid)
+            sources[r["chat_id"]] += 1
+        return {"total": len(rows), "good": good, "skills": [(names[k], n) for k, n in skills.most_common(20)],
+                "salaries": salaries, "sources": sources.most_common(3), "samples": samples[-10:]}
+
+    async def send_weekly(self, uid: int) -> bool:
+        st = await self.week_stats(uid, 7)
+        week = await self.db.funnel(uid, self.clock() - 7 * 86400)
+        total = await self.db.funnel(uid)
+        start = time.strftime("%d.%m", time.gmtime(self.clock() - 6 * 86400 + self.tz_offset * 3600))
+        end = time.strftime("%d.%m", time.gmtime(self.clock() + self.tz_offset * 3600))
+        lines = [f"📊 <b>Итоги недели</b> · {start}–{end}", ""]
+        if st["total"]:
+            good = f" (🎯 8+ из 10: {st['good']})" if st["good"] else ""
+            lines.append(f"📨 Прислал вакансий: <b>{st['total']}</b>{good}")
+        else:
+            lines.append("📨 Подходящих вакансий за неделю не было. Попробуйте добавить слова в «🔍 Искать» "
+                         "или описать шире «🧠 Мой профиль».")
+        lines.append(f"✅ Откликов за неделю: <b>{week['total']}</b>" +
+                     (f" · 🎤 собеседований: {week.get('interview', 0) + week.get('offer', 0)}"
+                      if week.get("interview") or week.get("offer") else ""))
+        if total["total"]:
+            lines.append("📈 За всё время: " + funnel_line(total))
+        if st["salaries"]:
+            lines.append(f"💰 Зарплата в ваших вакансиях: медиана <b>{fmt_kzt(median_kzt(st['salaries']))}</b> "
+                         f"(указана в {len(st['salaries'])} из {st['total']})")
+        if st["skills"]:
+            top = ", ".join(f"{escape(name)} · {n}" for name, n in st["skills"][:8])
+            lines.append(f"🛠 Чаще всего просят: {top}")
+        if st["sources"]:
+            parts = []
+            for chat_id, n in st["sources"]:
+                src = await self.db.get_source(chat_id)
+                parts.append(f"{escape(src.title if src else 'группа')} ({n})")
+            lines.append("📍 Больше всего из: " + ", ".join(parts))
+        if st["total"] and not week["total"]:
+            lines += ["", "💡 На этой неделе откликов не было. 1–2 отклика в день на вакансии с 🎯 8+ — "
+                          "и через пару недель будут собеседования."]
+        if uid == self.admin_id:
+            n = await self.db.count_candidates()
+            if n:
+                lines += ["", f"🧭 Нашёл {n} новых групп с вакансиями — посмотреть: /suggest"]
+        if not st["total"] and not total["total"]:
+            return False
+        self.sender.put(Outgoing(uid, "\n".join(lines),
+                                 markup=weekly_kb(tips=self.ai_on and bool(st["skills"]), top=st["good"] > 0)))
+        return True
+
     async def _link(self, m: StoredMessage) -> str | None:
+        if m.url:
+            return m.url
+        if is_feed(m.chat_id):
+            return None
         source = await self.db.get_source(m.chat_id)
         return message_link(m.chat_id, m.message_id, source.username if source else None)
 
@@ -442,6 +603,9 @@ class VacancyService:
             return str(cached["title"])
         first = next((ln.strip() for ln in m.text.splitlines() if tokenize(ln)), "")
         return first[:100]
+
+    async def week_top(self, uid: int, limit: int = 5) -> list:
+        return await self.db.top_sent(uid, self.clock() - 7 * 86400, limit)
 
     def notify_admin(self, text: str) -> None:
         if self.admin_id:

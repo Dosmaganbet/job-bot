@@ -73,7 +73,8 @@ class FakeAI:
                      scam_reason="обещают большой доход без опыта" if "в день" in low else "",
                      title=text.splitlines()[0][:40], city="Астана" if "астан" in low else "",
                      level="junior" if "junior" in low else "", summary="Суть: " + text[:30],
-                     contact="@hr" if "@hr" in low else "")
+                     contact="@hr" if "@hr" in low else "",
+                     skills=(["Linux", "SIEM"] if "soc" in low else []) + (["Python"] if "python" in low else []))
         for uid in profiles:
             a.scores[uid] = (self.scores.get(uid, 8), "тест")
         return a
@@ -92,6 +93,16 @@ class FakeAI:
 
     async def read_image(self, image, caption=""):
         return "Требуется SOC аналитик, Астана, писать @hr_pic"
+
+    async def interview_prep(self, vacancy, about):
+        return {"questions": [{"q": "Tell me about yourself", "ru": "Расскажите о себе",
+                               "a": "I am a 3rd year student.", "tip": "Коротко: учёба и навыки"}],
+                "ask": ["What will my first tasks be?"], "review": ["основы SIEM"]}
+
+    async def resume_tips(self, about, profile, skills, total, samples):
+        self.tips_args = (skills, total)
+        return {"have": ["Linux"], "missing": [{"skill": "SIEM", "count": 5, "how": "Splunk Fundamentals"}],
+                "about_fix": "Студент, знаю Linux.", "tips": ["Пишите про лабы"]}
 
 
 @pytest.fixture

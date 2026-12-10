@@ -43,6 +43,8 @@ class Settings:
     quiet_start: int = 0          # тихие часы: с 00:00 ...
     quiet_end: int = 8            # ... до 08:00 — утром всё приходит пачкой
     digest_hour: int = 9          # во сколько присылать утренний дайджест
+    weekly_hour: int = 19         # итоги недели — в воскресенье в это время
+    feeds_minutes: int = 30       # как часто проверять сайты (RSS)
     ocr_daily_limit: int = 300    # сколько картинок в день распознавать (AI Gemini)
 
     @property
@@ -125,6 +127,8 @@ def load_settings(require_bot: bool = True) -> Settings:
         quiet_start=min(23, max(0, _int("QUIET_START", 0))),
         quiet_end=min(23, max(0, _int("QUIET_END", 8))),
         digest_hour=min(23, max(0, _int("DIGEST_HOUR", 9))),
+        weekly_hour=min(23, max(0, _int("WEEKLY_HOUR", 19))),
+        feeds_minutes=max(10, _int("FEEDS_MINUTES", 30)),
         ocr_daily_limit=max(0, _int("OCR_DAILY_LIMIT", 300)),
     )
     settings.data_dir.mkdir(parents=True, exist_ok=True)

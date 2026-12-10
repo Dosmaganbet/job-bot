@@ -115,6 +115,29 @@ CREATE TABLE IF NOT EXISTS pending (
     added_at   INTEGER NOT NULL,
     PRIMARY KEY (user_id, chat_id, message_id)
 );
+-- группы, на которые ссылаются или из которых пересылают вакансии: кандидаты в источники
+CREATE TABLE IF NOT EXISTS candidates (
+    username   TEXT PRIMARY KEY,          -- в нижнем регистре, без @
+    mentions   INTEGER NOT NULL DEFAULT 0,
+    forwards   INTEGER NOT NULL DEFAULT 0,
+    first_seen INTEGER NOT NULL,
+    last_seen  INTEGER NOT NULL,
+    status     TEXT NOT NULL DEFAULT 'new',   -- new / added / hidden / skip (не группа)
+    title      TEXT NOT NULL DEFAULT '',
+    kind       TEXT NOT NULL DEFAULT '',      -- channel / group / user / bot
+    members    INTEGER NOT NULL DEFAULT 0,
+    checked_at INTEGER NOT NULL DEFAULT 0
+);
+-- сайты с вакансиями (RSS/Atom-ленты)
+CREATE TABLE IF NOT EXISTS feeds (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    url        TEXT NOT NULL UNIQUE,
+    title      TEXT NOT NULL DEFAULT '',
+    added_at   INTEGER NOT NULL,
+    last_ok    INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    items      INTEGER NOT NULL DEFAULT 0
+);
 -- служебные значения (когда был последний бэкап и т.п.)
 CREATE TABLE IF NOT EXISTS kv (
     name  TEXT PRIMARY KEY,
@@ -129,8 +152,31 @@ MIGRATIONS = {
         "about": "TEXT NOT NULL DEFAULT ''",     # «о себе» — для черновиков откликов
         "quiet": "INTEGER NOT NULL DEFAULT 1",   # тихие часы: ночью не присылать, утром пачкой
         "digest": "INTEGER NOT NULL DEFAULT 1",  # утренний дайджест «топ-5 за сутки»
+        "weekly": "INTEGER NOT NULL DEFAULT 1",  # отчёт по воскресеньям
+        "remind": "INTEGER NOT NULL DEFAULT 1",  # напоминать «Ответили на отклик?»
+        "min_salary": "INTEGER NOT NULL DEFAULT 0",  # не присылать вакансии с зарплатой ниже (тенге)
+    },
+    "messages": {
+        "url": "TEXT",                           # ссылка на вакансию с сайта (для Telegram — пусто)
+    },
+    "applied": {
+        "stage": "TEXT NOT NULL DEFAULT ''",     # '' / interview / offer / rejected / silent
+        "remind_at": "INTEGER NOT NULL DEFAULT 0",   # когда спросить «Ответили?» (0 — не спрашивать)
+        "updated_at": "INTEGER NOT NULL DEFAULT 0",
     },
 }
+
+FEED_BASE = -9_000_000_000_000   # «chat_id» сайтов: FEED_BASE - id (не пересекается с Telegram)
+FOLLOWUP_DAYS = 6                # через сколько дней спросить «Ответили?»
+STAGES = ("interview", "offer", "rejected", "silent")
+
+
+def feed_chat_id(feed_id: int) -> int:
+    return FEED_BASE - feed_id
+
+
+def is_feed(chat_id: int) -> bool:
+    return chat_id < FEED_BASE
 
 
 @dataclass
@@ -143,6 +189,9 @@ class User:
     about: str = ""
     quiet: bool = False
     digest: bool = False
+    weekly: bool = False
+    remind: bool = False
+    min_salary: int = 0
 
     @property
     def profile_ver(self) -> str:
@@ -155,7 +204,7 @@ def profile_version(profile: str) -> str:
 
 def _user(r) -> User:
     return User(r["id"], r["name"], r["joined_at"], bool(r["paused"]), r["profile"] or "", r["about"] or "",
-                bool(r["quiet"]), bool(r["digest"]))
+                bool(r["quiet"]), bool(r["digest"]), bool(r["weekly"]), bool(r["remind"]), r["min_salary"] or 0)
 
 
 @dataclass
@@ -174,6 +223,12 @@ class StoredMessage:
     date: int
     text: str
     text_hash: str
+    url: str | None = None     # только у вакансий с сайтов
+
+
+def _msg(r) -> StoredMessage:
+    return StoredMessage(r["chat_id"], r["message_id"], r["date"], r["text"], r["text_hash"],
+                         r["url"] if "url" in r.keys() else None)
 
 
 def now() -> int:
@@ -195,11 +250,16 @@ class Database:
         await self.conn.commit()
 
     async def _migrate(self) -> None:
+        added = set()
         for table, cols in MIGRATIONS.items():
             have = {r["name"] for r in await self._all(f"PRAGMA table_info({table})")}
             for col, decl in cols.items():
                 if col not in have:
                     await self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
+                    added.add((table, col))
+        if ("applied", "remind_at") in added:   # отклики из прошлой версии: тоже спросить «Ответили?»
+            await self.conn.execute("UPDATE applied SET remind_at = applied_at + ?, updated_at = applied_at",
+                                    (FOLLOWUP_DAYS * 86400,))
 
     async def close(self) -> None:
         if self.conn:
@@ -277,8 +337,11 @@ class Database:
         await self._exec("UPDATE users SET about = ? WHERE id = ?", (about.strip(), user_id))
 
     async def set_flag(self, user_id: int, flag: str, value: bool) -> None:
-        assert flag in ("quiet", "digest")
+        assert flag in ("quiet", "digest", "weekly", "remind")
         await self._exec(f"UPDATE users SET {flag} = ? WHERE id = ?", (int(value), user_id))
+
+    async def set_min_salary(self, user_id: int, amount: int) -> None:
+        await self._exec("UPDATE users SET min_salary = ? WHERE id = ?", (max(0, int(amount)), user_id))
 
     async def active_users(self) -> dict[int, User]:
         rows = await self._all("SELECT * FROM users WHERE paused = 0")
@@ -357,6 +420,9 @@ class Database:
         return [Source(r["chat_id"], r["title"], r["username"], r["last_message_id"], r["last_error"]) for r in rows]
 
     async def get_source(self, chat_id: int) -> Source | None:
+        if is_feed(chat_id):
+            f = await self._one("SELECT * FROM feeds WHERE id = ?", (FEED_BASE - chat_id,))
+            return Source(chat_id, f"🌐 {f['title'] or 'Сайт'}", None, 0, f["last_error"]) if f else None
         r = await self._one("SELECT * FROM sources WHERE chat_id = ?", (chat_id,))
         return Source(r["chat_id"], r["title"], r["username"], r["last_message_id"], r["last_error"]) if r else None
 
@@ -377,8 +443,8 @@ class Database:
         )
         if old is None:
             await self._exec(
-                "INSERT INTO messages(chat_id, message_id, date, text, text_hash) VALUES (?, ?, ?, ?, ?)",
-                (m.chat_id, m.message_id, m.date, m.text, m.text_hash),
+                "INSERT INTO messages(chat_id, message_id, date, text, text_hash, url) VALUES (?, ?, ?, ?, ?, ?)",
+                (m.chat_id, m.message_id, m.date, m.text, m.text_hash, m.url),
             )
             return "new"
         if old["text_hash"] == m.text_hash:
@@ -391,14 +457,14 @@ class Database:
 
     async def get_message(self, chat_id: int, message_id: int) -> StoredMessage | None:
         r = await self._one("SELECT * FROM messages WHERE chat_id = ? AND message_id = ?", (chat_id, message_id))
-        return StoredMessage(r["chat_id"], r["message_id"], r["date"], r["text"], r["text_hash"]) if r else None
+        return _msg(r) if r else None
 
     async def recent_messages(self, since: int) -> list[StoredMessage]:
         rows = await self._all(
-            "SELECT * FROM messages WHERE date >= ? AND chat_id IN (SELECT chat_id FROM sources) "
-            "ORDER BY date", (since,)
+            "SELECT * FROM messages WHERE date >= ? AND (chat_id IN (SELECT chat_id FROM sources) "
+            "OR chat_id IN (SELECT ? - id FROM feeds)) ORDER BY date", (since, FEED_BASE)
         )
-        return [StoredMessage(r["chat_id"], r["message_id"], r["date"], r["text"], r["text_hash"]) for r in rows]
+        return [_msg(r) for r in rows]
 
     # ---------- что кому отправлено ----------
     async def reserve_sent(self, user_id: int, m: StoredMessage) -> bool:
@@ -477,7 +543,7 @@ class Database:
         rows = await self._all(
             "SELECT m.* FROM saved s JOIN messages m ON m.chat_id = s.chat_id AND m.message_id = s.message_id "
             "WHERE s.user_id = ? ORDER BY s.saved_at DESC LIMIT ?", (user_id, limit))
-        return [StoredMessage(r["chat_id"], r["message_id"], r["date"], r["text"], r["text_hash"]) for r in rows]
+        return [_msg(r) for r in rows]
 
     # ---------- «Откликнулся» ----------
     async def toggle_applied(self, user_id: int, chat_id: int, message_id: int) -> bool:
@@ -486,17 +552,48 @@ class Database:
                                (user_id, chat_id, message_id))
         if cur.rowcount:
             return False
-        await self._exec("INSERT INTO applied(user_id, chat_id, message_id, applied_at) VALUES (?, ?, ?, ?)",
-                         (user_id, chat_id, message_id, now()))
+        t = now()
+        await self._exec("INSERT INTO applied(user_id, chat_id, message_id, applied_at, stage, remind_at, updated_at) "
+                         "VALUES (?, ?, ?, ?, '', ?, ?)",
+                         (user_id, chat_id, message_id, t, t + FOLLOWUP_DAYS * 86400, t))
         return True
 
-    async def list_applied(self, user_id: int, limit: int = 30) -> list[tuple[StoredMessage, int]]:
+    async def is_applied(self, user_id: int, chat_id: int, message_id: int) -> bool:
+        return bool(await self._one("SELECT 1 FROM applied WHERE user_id = ? AND chat_id = ? AND message_id = ?",
+                                    (user_id, chat_id, message_id)))
+
+    async def list_applied(self, user_id: int, limit: int = 30) -> list[tuple[StoredMessage, int, str]]:
         rows = await self._all(
-            "SELECT m.*, a.applied_at FROM applied a JOIN messages m ON m.chat_id = a.chat_id "
+            "SELECT m.*, a.applied_at, a.stage FROM applied a JOIN messages m ON m.chat_id = a.chat_id "
             "AND m.message_id = a.message_id WHERE a.user_id = ? ORDER BY a.applied_at DESC LIMIT ?",
             (user_id, limit))
-        return [(StoredMessage(r["chat_id"], r["message_id"], r["date"], r["text"], r["text_hash"]), r["applied_at"])
-                for r in rows]
+        return [(_msg(r), r["applied_at"], r["stage"] or "") for r in rows]
+
+    async def set_stage(self, user_id: int, chat_id: int, message_id: int, stage: str, remind_at: int = 0) -> bool:
+        assert stage in STAGES or stage == ""
+        cur = await self._exec(
+            "UPDATE applied SET stage = ?, remind_at = ?, updated_at = ? WHERE user_id = ? AND chat_id = ? "
+            "AND message_id = ?", (stage, remind_at, now(), user_id, chat_id, message_id))
+        return cur.rowcount > 0
+
+    async def snooze(self, user_id: int, chat_id: int, message_id: int, remind_at: int) -> None:
+        await self._exec("UPDATE applied SET remind_at = ? WHERE user_id = ? AND chat_id = ? AND message_id = ?",
+                         (remind_at, user_id, chat_id, message_id))
+
+    async def due_followups(self, at: int, limit: int = 50) -> list[aiosqlite.Row]:
+        """Отклики, по которым пора спросить «Ответили?» / «Как прошло собеседование?»."""
+        return await self._all(
+            "SELECT a.*, u.paused, u.remind FROM applied a JOIN users u ON u.id = a.user_id "
+            "WHERE a.remind_at > 0 AND a.remind_at <= ? AND a.stage IN ('', 'interview') "
+            "ORDER BY a.remind_at LIMIT ?", (at, limit))
+
+    async def funnel(self, user_id: int, since: int = 0) -> dict[str, int]:
+        """Воронка откликов: сколько всего, сколько на каждом этапе."""
+        rows = await self._all("SELECT stage, COUNT(*) AS n FROM applied WHERE user_id = ? AND applied_at >= ? "
+                               "GROUP BY stage", (user_id, since))
+        out = {r["stage"] or "waiting": r["n"] for r in rows}
+        out["total"] = sum(r["n"] for r in rows)
+        return out
 
     # ---------- тихие часы ----------
     async def add_pending(self, user_id: int, chat_id: int, message_id: int) -> None:
@@ -508,7 +605,7 @@ class Database:
             "SELECT m.* FROM pending p JOIN messages m ON m.chat_id = p.chat_id AND m.message_id = p.message_id "
             "WHERE p.user_id = ? ORDER BY m.date", (user_id,))
         await self._exec("DELETE FROM pending WHERE user_id = ?", (user_id,))
-        return [StoredMessage(r["chat_id"], r["message_id"], r["date"], r["text"], r["text_hash"]) for r in rows]
+        return [_msg(r) for r in rows]
 
     async def users_with_pending(self) -> list[int]:
         return [r["user_id"] for r in await self._all("SELECT DISTINCT user_id FROM pending")]
@@ -521,8 +618,75 @@ class Database:
             "JOIN messages m ON m.chat_id = s.chat_id AND m.message_id = s.message_id "
             "WHERE s.user_id = ? AND s.sent_at >= ? ORDER BY sc.score DESC, m.date DESC LIMIT ?",
             (user_id, since, limit))
-        return [(StoredMessage(r["chat_id"], r["message_id"], r["date"], r["text"], r["text_hash"]),
+        return [(_msg(r),
                  r["score"], r["reason"]) for r in rows]
+
+    async def sent_since(self, user_id: int, since: int) -> list[aiosqlite.Row]:
+        """Всё, что человеку прислали с момента since: текст, разбор AI и его оценка."""
+        return await self._all(
+            "SELECT s.chat_id, s.message_id, s.text_hash, s.sent_at, m.text, m.date, m.url, c.data AS ai, "
+            "sc.score FROM sent s LEFT JOIN messages m ON m.chat_id = s.chat_id AND m.message_id = s.message_id "
+            "LEFT JOIN ai_cache c ON c.text_hash = s.text_hash "
+            "LEFT JOIN ai_scores sc ON sc.user_id = s.user_id AND sc.text_hash = s.text_hash "
+            "WHERE s.user_id = ? AND s.sent_at >= ? ORDER BY s.sent_at", (user_id, since))
+
+    # ---------- кандидаты в группы-источники ----------
+    async def note_candidate(self, username: str, forwarded: bool = False) -> None:
+        u = username.lower().lstrip("@")
+        t = now()
+        col = "forwards" if forwarded else "mentions"
+        await self._exec(
+            f"INSERT INTO candidates(username, {col}, first_seen, last_seen) VALUES (?, 1, ?, ?) "
+            f"ON CONFLICT(username) DO UPDATE SET {col} = {col} + 1, last_seen = excluded.last_seen", (u, t, t))
+
+    async def list_candidates(self, limit: int = 8, min_score: int = 2) -> list[aiosqlite.Row]:
+        """Лучшие новые кандидаты (пересылка весит больше, чем ссылка), без уже добавленных групп."""
+        return await self._all(
+            "SELECT *, forwards * 3 + mentions AS score FROM candidates WHERE status = 'new' "
+            "AND forwards * 3 + mentions >= ? AND username NOT IN "
+            "(SELECT lower(username) FROM sources WHERE username IS NOT NULL) "
+            "ORDER BY score DESC, last_seen DESC LIMIT ?", (min_score, limit))
+
+    async def get_candidate(self, username: str) -> aiosqlite.Row | None:
+        return await self._one("SELECT * FROM candidates WHERE username = ?", (username.lower(),))
+
+    async def update_candidate(self, username: str, **fields) -> None:
+        allowed = {"status", "title", "kind", "members", "checked_at"}
+        assert set(fields) <= allowed
+        cols = ", ".join(f"{k} = ?" for k in fields)
+        await self._exec(f"UPDATE candidates SET {cols} WHERE username = ?", (*fields.values(), username.lower()))
+
+    async def count_candidates(self, min_score: int = 2) -> int:
+        r = await self._one(
+            "SELECT COUNT(*) AS n FROM candidates WHERE status = 'new' AND forwards * 3 + mentions >= ? "
+            "AND username NOT IN (SELECT lower(username) FROM sources WHERE username IS NOT NULL)", (min_score,))
+        return r["n"]
+
+    # ---------- сайты (RSS) ----------
+    async def add_feed(self, url: str, title: str) -> int | None:
+        cur = await self._exec("INSERT OR IGNORE INTO feeds(url, title, added_at) VALUES (?, ?, ?)",
+                               (url.strip(), title.strip()[:80], now()))
+        return cur.lastrowid if cur.rowcount else None
+
+    async def list_feeds(self) -> list[aiosqlite.Row]:
+        return await self._all("SELECT * FROM feeds ORDER BY id")
+
+    async def get_feed(self, feed_id: int) -> aiosqlite.Row | None:
+        return await self._one("SELECT * FROM feeds WHERE id = ?", (feed_id,))
+
+    async def delete_feed(self, feed_id: int) -> bool:
+        cur = await self._exec("DELETE FROM feeds WHERE id = ?", (feed_id,))
+        await self._exec("DELETE FROM messages WHERE chat_id = ?", (feed_chat_id(feed_id),))
+        return cur.rowcount > 0
+
+    async def feed_result(self, feed_id: int, ok: bool, error: str | None = None, added: int = 0,
+                          title: str | None = None) -> None:
+        if ok:
+            await self._exec("UPDATE feeds SET last_ok = ?, last_error = NULL, items = items + ?, "
+                             "title = CASE WHEN title = '' AND ? IS NOT NULL THEN ? ELSE title END WHERE id = ?",
+                             (now(), added, title, (title or "")[:80], feed_id))
+        else:
+            await self._exec("UPDATE feeds SET last_error = ? WHERE id = ?", ((error or "ошибка")[:200], feed_id))
 
     # ---------- служебные значения ----------
     async def kv_get(self, name: str, default: str = "") -> str:
@@ -569,4 +733,5 @@ class Database:
         await self._exec("DELETE FROM dislikes WHERE created_at < ?", (now() - 90 * 86400,))
         await self._exec("DELETE FROM uptime WHERE last_seen < ?", (cutoff,))
         await self._exec("DELETE FROM invites WHERE used_by IS NOT NULL AND used_at < ?", (cutoff,))
+        await self._exec("DELETE FROM candidates WHERE status = 'new' AND last_seen < ?", (now() - 90 * 86400,))
         return cur.rowcount
