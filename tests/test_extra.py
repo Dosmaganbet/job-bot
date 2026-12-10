@@ -126,3 +126,16 @@ async def test_image_daily_limit(db, ai_service):
     ai_service.ocr_daily_limit = 1
     assert await ai_service.read_image(b"x", "")
     assert await ai_service.read_image(b"x", "") == ""
+
+
+async def test_whats_new_sent_once(db, sender, outbox):
+    from jobbot.app import announce_whats_new
+    await setup(db)
+    settings = SimpleNamespace(admin_id=USER)
+    await announce_whats_new(db, sender, settings)
+    await announce_whats_new(db, sender, settings)
+    await sender.join()
+    msgs = outbox.to(USER)
+    assert len(msgs) == 1 and "Что нового" in msgs[0].text
+    buttons = [b.text for row in msgs[0].markup.keyboard for b in row]
+    assert "✅ Мои отклики" in buttons and "🔔 Уведомления" in buttons

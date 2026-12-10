@@ -383,7 +383,8 @@ async def stats_text(db: Database, reader: Reader, sender: Sender, service: Vaca
         f"<b>AI:</b> {ai}",
         f"Запросов к AI: {c.get('ai_calls', 0)}, неудачных: {c.get('ai_failed', 0)}, "
         f"отсеяно неподходящих: {c.get('ai_filtered', 0)}, помечено «мошенничество»: {c.get('scam_flagged', 0)}, "
-        f"нажатий «Не то»: {c.get('dislikes', 0)}",
+        f"нажатий «Не то»: {c.get('dislikes', 0)}, распознано картинок: {c.get('ocr_done', 0)}, "
+        f"отложено на утро (тихие часы): {c.get('quiet_held', 0)}",
         f"Последняя копия базы: {fmt_time(last_backup) if last_backup else 'ещё не было'}",
         "",
         "<b>Когда бот был онлайн</b> (последние запуски):",
