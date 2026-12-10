@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
 import re
@@ -23,6 +24,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable
 
+VISION_PROVIDERS = {"gemini"}   # сервисы, которые умеют читать картинки
 log = logging.getLogger(__name__)
 
 GROQ_URL = "https://api.groq.com/openai/v1"
@@ -161,11 +163,22 @@ class LLM:
                 body["reasoning_effort"] = "low"   # меньше «размышлений» — быстрее и дешевле по лимитам
         return body
 
-    async def complete(self, system: str, user: str, max_tokens: int = 1200, json_mode: bool = True) -> str:
+    def has_vision(self) -> bool:
+        return any(p.name in VISION_PROVIDERS for p in self.providers)
+
+    async def complete(self, system: str, user: str, max_tokens: int = 1200, json_mode: bool = True,
+                       images: list[bytes] | None = None) -> str:
         if not self.providers:
             raise AIUnavailable("AI не настроен")
-        messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
+        content: str | list = user
+        if images:   # картинки умеет читать только Gemini
+            content = [{"type": "text", "text": user}] + [
+                {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + base64.b64encode(b).decode()}}
+                for b in images]
+        messages = [{"role": "system", "content": system}, {"role": "user", "content": content}]
         for p in self.providers:
+            if images and p.name not in VISION_PROVIDERS:
+                continue
             if not p.ready():
                 continue
             text = await self._try(p, messages, max_tokens, json_mode)
@@ -510,10 +523,20 @@ class SmartAI:
                 "include": words("include", 20), "exclude": words("exclude", 12),
                 "required": words("required", 8)}
 
-    async def draft_reply(self, vacancy: str, about: str, name: str) -> str:
+    async def read_image(self, image: bytes, caption: str = "") -> str:
+        """Достаёт текст с картинки (объявление о вакансии на баннере/скриншоте)."""
+        system = ("Перепиши весь текст с картинки дословно, сохраняя строки. Ничего не добавляй и не объясняй. "
+                  "Если текста на картинке нет или он не читается — ответь пустой строкой.")
+        text = await self.llm.complete(system, f"Подпись к картинке: {caption[:300] or '(нет)'}",
+                                       max_tokens=1500, json_mode=False, images=[image])
+        text = re.sub(r"^```\w*|```$", "", text.strip()).strip()
+        return text[:4000]
+
+    async def draft_reply(self, vacancy: str, about: str, name: str, lang: str = "auto") -> str:
+        language = ("Язык — английский (даже если вакансия на другом языке), простой и понятный, уровень B1."
+                    if lang == "en" else "Язык — как в вакансии (русский, казахский или английский).")
         system = """Напиши короткий отклик на вакансию от лица соискателя — его отправят работодателю в Telegram.
-Правила: 4-7 предложений, вежливо и просто, без воды и пафоса. Язык — как в вакансии (русский, казахский
-или английский). Используй ТОЛЬКО факты о человеке из раздела «О СЕБЕ», почти дословно. Запрещено:
+Правила: 4-7 предложений, вежливо и просто, без воды и пафоса. """ + language + """ Используй ТОЛЬКО факты о человеке из раздела «О СЕБЕ», почти дословно. Запрещено:
 придумывать опыт, роли, достижения или навыки («управлял командой», «активно работал», «имею опыт» —
 если этого нет в «О СЕБЕ»); усиливать факты («знаю основы» нельзя превращать в «владею»); утверждать,
 что он соответствует требованию, которого нет в «О СЕБЕ». Если опыта нет — честно напиши, что готов

@@ -1,6 +1,8 @@
 """Обработчики для обычных пользователей: вход по коду, настройка фильтров, меню."""
 from __future__ import annotations
 
+import contextlib
+
 import time
 from html import escape
 
@@ -462,7 +464,7 @@ async def about_text(message: Message, state: FSMContext, db: Database, me: User
         m = await db.get_message(chat_id, message_id)
         if m:
             me = await db.get_user(me.id)
-            await make_draft(message, me, m, service, db)
+            await make_draft(message, me, m, service, db, data.get("lang", "auto"))
 
 
 # ---------- кнопки под вакансией ----------
@@ -485,16 +487,18 @@ async def typing(message: Message) -> None:
         pass
 
 
-async def make_draft(message: Message, me: User, m, service: VacancyService, db: Database) -> None:
+async def make_draft(message: Message, me: User, m, service: VacancyService, db: Database,
+                     lang: str = "auto") -> None:
     await typing(message)
     try:
-        text = await service.ai.draft_reply(m.text, me.about, me.name)
+        text = await service.ai.draft_reply(m.text, me.about, me.name, lang=lang)
     except AIUnavailable:
         return await message.answer("AI сейчас перегружен 😕 Попробуйте через пару минут.")
     cached = await db.get_ai(m.text_hash) or {}
     where = f"\n\n✉️ Куда отправить: {escape(str(cached['contact']))}" if cached.get("contact") else ""
-    await message.answer("✍️ <b>Черновик отклика</b> — проверьте и поправьте под себя:\n\n"
-                         f"{escape(text)}{where}")
+    head = "🇬🇧 <b>Отклик на английском</b>" if lang == "en" else "✍️ <b>Черновик отклика</b>"
+    await message.answer(f"{head} — проверьте и поправьте под себя:\n\n<code>{escape(text)}</code>{where}\n\n"
+                         "<i>Нажмите на текст — он скопируется. Отправили? Жмите «✅ Откликнулся» под вакансией.</i>")
 
 
 @router.callback_query(F.data.startswith("v:"))
@@ -505,6 +509,20 @@ async def vacancy_action(call: CallbackQuery, state: FSMContext, db: Database, m
         chat_id, message_id = int(chat_id), int(message_id)
     except ValueError:
         return await call.answer()
+    if act == "a":
+        if await db.get_message(chat_id, message_id) is None:
+            return await call.answer("Эта вакансия уже удалена из базы (старше 30 дней).", show_alert=True)
+        on = await db.toggle_applied(me.id, chat_id, message_id)
+        await call.answer("✅ Отмечено! Список — в «✅ Мои отклики»" if on else "Отметка снята")
+        markup = call.message.reply_markup if call.message else None
+        if markup:   # перекрашиваем кнопку, остальные оставляем как были
+            for row in markup.inline_keyboard:
+                for b in row:
+                    if b.callback_data == call.data:
+                        b.text = "✅ Откликнулся ✔️" if on else "✅ Откликнулся"
+            with contextlib.suppress(Exception):
+                await call.message.edit_reply_markup(reply_markup=markup)
+        return
     if act == "u":
         await db.unsave_vacancy(me.id, chat_id, message_id)
         await call.answer("Убрано из сохранённых")
@@ -522,18 +540,19 @@ async def vacancy_action(call: CallbackQuery, state: FSMContext, db: Database, m
             return await call.answer("👌 Понял, такие буду присылать реже")
         return await call.answer("👌 Понял. Чтобы такие не приходили: добавьте слово в «🚫 Исключить» или "
                                  "опишите себя в «🧠 Мой профиль» — AI начнёт отсеивать лишнее.", show_alert=True)
-    if act == "d":
+    if act in ("d", "e"):
+        lang = "en" if act == "e" else "auto"
         if not service.ai_on:
             return await call.answer("AI в этом боте не включён администратором", show_alert=True)
         if not me.about:
             await state.set_state(About.waiting)
-            await state.update_data(draft=f"{chat_id}:{message_id}")
+            await state.update_data(draft=f"{chat_id}:{message_id}", lang=lang)
             await call.answer()
             return await call.message.answer(ABOUT_ASK)
         if not _draft_allowed(me.id):
             return await call.answer(f"На сегодня лимит черновиков ({DRAFTS_PER_DAY}) исчерпан", show_alert=True)
         await call.answer("✍️ Пишу черновик…")
-        return await make_draft(call.message, me, m, service, db)
+        return await make_draft(call.message, me, m, service, db, lang)
     await call.answer()
 
 
@@ -545,6 +564,42 @@ async def saved_list(message: Message, state: FSMContext, me: User, service: Vac
         return await message.answer("Пока пусто. Нажимайте «⭐ Сохранить» под вакансиями — они будут здесь "
                                     "(и не удалятся через 30 дней).")
     await message.answer(f"⭐ Ваши сохранённые вакансии (последние {n}) 👇")
+
+
+@router.message(F.text == kb.BTN_APPLIED)
+async def applied_list(message: Message, state: FSMContext, me: User, service: VacancyService) -> None:
+    await state.clear()
+    if not await service.send_applied(me.id):
+        await message.answer("Пока пусто. Откликнулись на вакансию — нажмите под ней «✅ Откликнулся». "
+                             "Так видно, куда вы уже писали и когда, и вы не напишете дважды.")
+
+
+def notify_text(me: User, settings: Settings) -> str:
+    return ("🔔 <b>Уведомления</b>\n\n"
+            f"<b>Тихие часы</b> ({settings.quiet_start:02d}:00–{settings.quiet_end:02d}:00): ночью бот молчит, "
+            "а утром присылает всё найденное одной пачкой.\n"
+            f"<b>Утренний топ-5</b> (в {settings.digest_hour:02d}:00): 5 лучших вакансий за сутки по оценке AI — "
+            "если что-то пропустили. Нужен заполненный «🧠 Мой профиль».\n\nНажмите, чтобы включить или выключить:")
+
+
+@router.message(F.text == kb.BTN_NOTIFY)
+async def notify_menu(message: Message, state: FSMContext, me: User, settings: Settings) -> None:
+    await state.clear()
+    await message.answer(notify_text(me, settings), reply_markup=kb.notify_kb(
+        me.quiet, me.digest, settings.quiet_start, settings.quiet_end, settings.digest_hour))
+
+
+@router.callback_query(F.data.in_({"nt:quiet", "nt:digest"}))
+async def notify_toggle(call: CallbackQuery, db: Database, me: User, settings: Settings) -> None:
+    flag = call.data.split(":")[1]
+    value = not getattr(me, flag)
+    await db.set_flag(me.id, flag, value)
+    quiet = value if flag == "quiet" else me.quiet
+    digest = value if flag == "digest" else me.digest
+    await call.answer("Включено ✅" if value else "Выключено")
+    with contextlib.suppress(Exception):
+        await call.message.edit_reply_markup(reply_markup=kb.notify_kb(
+            quiet, digest, settings.quiet_start, settings.quiet_end, settings.digest_hour))
 
 
 @router.message(F.text)

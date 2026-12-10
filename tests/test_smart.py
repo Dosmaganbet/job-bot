@@ -36,7 +36,7 @@ async def test_ai_lines_and_buttons(db, ai_service, outbox):
         item = outbox.to(uid)[0]
         assert "🤖 Суть:" in item.text and "🏷 junior · Астана" in item.text and "✉️ Отклик: @hr" in item.text
         buttons = [b.callback_data for row in item.markup.inline_keyboard for b in row if b.callback_data]
-        assert buttons == [f"v:d:{GROUP_A}:1", f"v:s:{GROUP_A}:1", f"v:n:{GROUP_A}:1"]
+        assert buttons == [f"v:d:{GROUP_A}:1", f"v:e:{GROUP_A}:1", f"v:a:{GROUP_A}:1", f"v:s:{GROUP_A}:1", f"v:n:{GROUP_A}:1"]
     assert "🎯 Подходит на 8/10" in outbox.to(AI_USER)[0].text
     assert "🎯" not in outbox.to(KW_USER)[0].text
 

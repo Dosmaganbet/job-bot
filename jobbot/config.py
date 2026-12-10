@@ -38,6 +38,12 @@ class Settings:
     # ---- надёжность ----
     healthcheck_url: str = ""     # адрес «пульса» (например, healthchecks.io), пусто — выключено
     backup_days: int = 7          # раз во сколько дней присылать админу копию базы (0 — не присылать)
+    # ---- время ----
+    tz_offset: int = 5            # часовой пояс пользователей (Астана/Алматы — UTC+5)
+    quiet_start: int = 0          # тихие часы: с 00:00 ...
+    quiet_end: int = 8            # ... до 08:00 — утром всё приходит пачкой
+    digest_hour: int = 9          # во сколько присылать утренний дайджест
+    ocr_daily_limit: int = 300    # сколько картинок в день распознавать (AI Gemini)
 
     @property
     def ai_configured(self) -> bool:
@@ -115,6 +121,11 @@ def load_settings(require_bot: bool = True) -> Settings:
         max_users=max(1, _int("MAX_USERS", 300)),
         healthcheck_url=_str("HEALTHCHECK_URL"),
         backup_days=max(0, _int("BACKUP_DAYS", 7)),
+        tz_offset=min(14, max(-12, _int("TZ_OFFSET", 5))),
+        quiet_start=min(23, max(0, _int("QUIET_START", 0))),
+        quiet_end=min(23, max(0, _int("QUIET_END", 8))),
+        digest_hour=min(23, max(0, _int("DIGEST_HOUR", 9))),
+        ocr_daily_limit=max(0, _int("OCR_DAILY_LIMIT", 300)),
     )
     settings.data_dir.mkdir(parents=True, exist_ok=True)
     settings.log_dir.mkdir(parents=True, exist_ok=True)

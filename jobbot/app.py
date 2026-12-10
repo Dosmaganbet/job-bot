@@ -64,6 +64,32 @@ async def cleanup(db: Database, days: int) -> None:
         await asyncio.sleep(CLEANUP_EVERY)
 
 
+async def morning_tick(db: Database, service: VacancyService, settings: Settings) -> None:
+    """Утро: (1) после тихих часов — отложенные вакансии; (2) в DIGEST_HOUR — топ-5 за сутки."""
+    day, hour = service.local_day(), service.local_hour()
+    if not service.is_quiet_now() and await db.kv_get("flush_day") != day:
+        await db.kv_set("flush_day", day)
+        n = await service.flush_pending()
+        if n:
+            log.info("Утренняя пачка: отправлено %s вакансий", n)
+    if hour >= settings.digest_hour and await db.kv_get("digest_day") != day:
+        await db.kv_set("digest_day", day)
+        for u in (await db.active_users()).values():
+            if u.digest and u.profile:
+                await service.send_digest(u.id)
+
+
+async def morning_loop(db: Database, service: VacancyService, settings: Settings) -> None:
+    while True:
+        try:
+            await morning_tick(db, service, settings)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("Ошибка утренней рассылки")
+        await asyncio.sleep(60)
+
+
 async def set_commands(bot: Bot, admin_id: int) -> None:
     base = [BotCommand(command="start", description="Начать / меню"),
             BotCommand(command="profile", description="Мой профиль"),
@@ -107,7 +133,9 @@ async def run(settings: Settings) -> None:
 
     ai = SmartAI(build_llm(settings, on_problem=ai_problem)) if settings.ai_configured else None
     service = VacancyService(db, sender, settings.admin_id, settings.lookback_days, settings.max_backlog,
-                             ai=ai, ai_min_score=settings.ai_min_score)
+                             ai=ai, ai_min_score=settings.ai_min_score, tz_offset=settings.tz_offset,
+                             quiet_start=settings.quiet_start, quiet_end=settings.quiet_end)
+    service.ocr_daily_limit = settings.ocr_daily_limit
     if ai:
         log.info("AI включён: %s", ", ".join(p.name for p in ai.llm.providers))
     else:
@@ -152,6 +180,7 @@ async def run(settings: Settings) -> None:
         asyncio.create_task(backup_loop(bot, settings, db), name="backup"),
         asyncio.create_task(healthcheck_loop(settings.healthcheck_url, live.alive), name="healthcheck"),
         asyncio.create_task(admin.auto_groups_loop(db, reader), name="auto-groups"),
+        asyncio.create_task(morning_loop(db, service, settings), name="morning"),
     ]
     sender.put(Outgoing(settings.admin_id, "✅ Бот запущен"))
     try:
