@@ -16,7 +16,7 @@ from aiogram.types import BotCommand, BotCommandScopeChat, BotCommandScopeDefaul
 from .ai import SmartAI, build_llm
 from .bot import admin, user
 from .bot.common import UserMiddleware
-from .bot.keyboards import link_button
+from .bot.keyboards import link_button, main_menu
 from .config import Settings
 from .db import Database, now
 from .maintenance import Liveness, backup_loop, healthcheck_loop
@@ -77,6 +77,25 @@ async def morning_tick(db: Database, service: VacancyService, settings: Settings
         for u in (await db.active_users()).values():
             if u.digest and u.profile:
                 await service.send_digest(u.id)
+
+
+WHATS_NEW_KEY = "whats_new_v2"
+WHATS_NEW = ("🆕 <b>Что нового в боте</b>\n\n"
+             "✅ <b>Откликнулся</b> — отметка под вакансией, список в «✅ Мои отклики»\n"
+             "🇬🇧 <b>Отклик на English</b> — черновик на английском по кнопке\n"
+             "🖼 <b>Вакансии с картинок</b> — теперь читаю и баннеры без текста\n"
+             "🌙 <b>Тихие часы</b> 00:00–08:00 — ночью не бужу, утром присылаю всё пачкой\n"
+             "🏆 <b>Утренний топ-5</b> в 09:00 — лучшее за сутки (нужен «🧠 Мой профиль»)\n\n"
+             "Настроить или выключить — «🔔 Уведомления» в меню.")
+
+
+async def announce_whats_new(db: Database, sender: Sender, settings: Settings) -> None:
+    """Один раз после обновления рассказывает всем, что появилось нового."""
+    if await db.kv_get(WHATS_NEW_KEY):
+        return
+    await db.kv_set(WHATS_NEW_KEY, "1")
+    for u in (await db.active_users()).values():
+        sender.put(Outgoing(u.id, WHATS_NEW, markup=main_menu(False, u.id == settings.admin_id)))
 
 
 async def morning_loop(db: Database, service: VacancyService, settings: Settings) -> None:
@@ -183,6 +202,10 @@ async def run(settings: Settings) -> None:
         asyncio.create_task(morning_loop(db, service, settings), name="morning"),
     ]
     sender.put(Outgoing(settings.admin_id, "✅ Бот запущен"))
+    try:
+        await announce_whats_new(db, sender, settings)
+    except Exception:
+        log.exception("Не удалось разослать «Что нового»")
     try:
         while True:
             try:
