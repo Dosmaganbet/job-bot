@@ -319,3 +319,33 @@ async def test_old_applied_get_reminders_after_upgrade(tmp_path):
     row = (await d._all("SELECT * FROM applied"))[0]
     assert row["remind_at"] == 1000 + 6 * 86400 and row["stage"] == ""
     await d.close()
+
+
+async def test_download_reads_whole_feed_in_chunks():
+    """Лента приходит кусками — должны прочитать целиком, а не первый кусок."""
+    from aiohttp import web
+    from jobbot.feeds import download
+    big = rss_bytes(now(), now()) * 1 + b"<!--" + b"x" * 300_000 + b"-->"
+
+    async def handler(request):
+        resp = web.StreamResponse()
+        await resp.prepare(request)
+        for i in range(0, len(big), 7000):
+            await resp.write(big[i:i + 7000])
+        await resp.write_eof()
+        return resp
+
+    app = web.Application()
+    app.router.add_get("/rss", handler)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]
+    try:
+        data = await download(f"http://127.0.0.1:{port}/rss")
+    finally:
+        await runner.cleanup()
+    assert data == big
+    title, items = parse_feed(data)
+    assert len(items) == 3

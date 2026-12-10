@@ -188,7 +188,12 @@ async def download(url: str, timeout: int = 40) -> bytes:
             async with http.get(url, allow_redirects=True) as r:
                 if r.status != 200:
                     raise FeedError(f"сайт ответил {r.status}")
-                data = await r.content.read(MAX_BYTES + 1)
+                data = bytearray()          # read(n) отдаёт только то, что уже пришло, — читаем до конца
+                async for chunk in r.content.iter_chunked(64 * 1024):
+                    data += chunk
+                    if len(data) > MAX_BYTES:
+                        break
+                data = bytes(data)
     except FeedError:
         raise
     except asyncio.TimeoutError:
