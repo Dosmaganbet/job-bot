@@ -55,6 +55,7 @@ class FakeAI:
         self.calls = 0
         self.down = False
         self.scores = {}          # uid -> оценка
+        self.llm = type("L", (), {"has_vision": lambda self: True})()
 
     def available(self):
         return not self.down
@@ -84,8 +85,13 @@ class FakeAI:
         return {"profile": "Ищет: " + profile, "include": ["soc", "pentest"], "exclude": ["senior"],
                 "required": []}
 
-    async def draft_reply(self, vacancy, about, name):
+    async def draft_reply(self, vacancy, about, name, lang="auto"):
+        if lang == "en":
+            return f"Hello! I am {name}."
         return f"Здравствуйте! Я {name}. {about[:20]}"
+
+    async def read_image(self, image, caption=""):
+        return "Требуется SOC аналитик, Астана, писать @hr_pic"
 
 
 @pytest.fixture

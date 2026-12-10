@@ -32,6 +32,8 @@ from .config import Settings
 from .db import Database
 from .service import Incoming, VacancyService
 
+OCR_MAX_CAPTION = 200          # картинки с длинной подписью не распознаём — текст уже есть
+OCR_MAX_BYTES = 5 * 1024 * 1024
 log = logging.getLogger(__name__)
 
 SYNC_INTERVAL = 300        # раз в 5 минут проверяем, не пропущено ли что-то (страховка)
@@ -123,11 +125,34 @@ class Reader:
     def _to_incoming(self, msg) -> Incoming:
         return Incoming(msg.chat_id, msg.id, int(msg.date.timestamp()), msg.message or "")
 
+    async def _incoming(self, msg) -> Incoming:
+        """Как _to_incoming, но вакансии-картинки (баннер без текста) прогоняет через распознавание текста."""
+        inc = self._to_incoming(msg)
+        if not getattr(msg, "photo", None) or len(inc.text) >= OCR_MAX_CAPTION:
+            return inc
+        stored = await self.db.get_message(inc.chat_id, inc.message_id)
+        if stored is not None:      # уже распознавали — второй раз не тратим лимит
+            return Incoming(inc.chat_id, inc.message_id, inc.date, stored.text)
+        if not self.service.ocr_left():
+            return inc
+        try:
+            data = await self.client.download_media(msg, file=bytes)
+        except Exception as e:
+            log.warning("Не удалось скачать картинку: %s", type(e).__name__)
+            return inc
+        if not data or len(data) > OCR_MAX_BYTES:
+            return inc
+        found = (await self.service.read_image(data, inc.text)).strip()
+        if len(found) < 20:
+            return inc
+        text = f"{inc.text}\n\n🖼 Текст с картинки:\n{found}" if inc.text else f"🖼 Текст с картинки:\n{found}"
+        return Incoming(inc.chat_id, inc.message_id, inc.date, text)
+
     async def _on_new(self, event) -> None:
         if event.chat_id not in self.source_ids or event.message.action:
             return
         try:
-            m = await self.service.ingest(self._to_incoming(event.message))
+            m = await self.service.ingest(await self._incoming(event.message))
             if m:
                 await self.service.deliver([m])
         except Exception:
@@ -138,7 +163,7 @@ class Reader:
         if event.chat_id not in self.source_ids:
             return
         try:
-            m = await self.service.ingest(self._to_incoming(event.message))
+            m = await self.service.ingest(await self._incoming(event.message))
             if m:  # текст изменился — возможно, теперь вакансия подходит кому-то ещё
                 await self.service.deliver([m])
         except Exception:
@@ -178,7 +203,7 @@ class Reader:
                     try:
                         msgs = await self.fetch_missed(src.chat_id, src.last_message_id)
                         for msg in msgs:
-                            m = await self.service.ingest(self._to_incoming(msg))
+                            m = await self.service.ingest(await self._incoming(msg))
                             if m:
                                 fresh.append(m)
                         if src.last_error:

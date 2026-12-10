@@ -15,8 +15,10 @@ BTN_HELP = "❓ Помощь"
 BTN_ADMIN = "⚙️ Админ"
 BTN_PROFILE = "🧠 Мой профиль"
 BTN_SAVED = "⭐ Сохранённые"
+BTN_APPLIED = "✅ Мои отклики"
+BTN_NOTIFY = "🔔 Уведомления"
 MENU_TEXTS = {BTN_FILTERS, BTN_ADD, BTN_DEL, BTN_PAUSE, BTN_RESUME, BTN_RECENT, BTN_HELP, BTN_ADMIN,
-              BTN_PROFILE, BTN_SAVED}
+              BTN_PROFILE, BTN_SAVED, BTN_APPLIED, BTN_NOTIFY}
 
 KIND_NAMES = {
     INCLUDE: "🔍 Искать",
@@ -30,7 +32,8 @@ def main_menu(paused: bool, is_admin: bool) -> ReplyKeyboardMarkup:
         [KeyboardButton(text=BTN_RECENT)],
         [KeyboardButton(text=BTN_PROFILE), KeyboardButton(text=BTN_FILTERS)],
         [KeyboardButton(text=BTN_ADD), KeyboardButton(text=BTN_DEL)],
-        [KeyboardButton(text=BTN_SAVED), KeyboardButton(text=BTN_RESUME if paused else BTN_PAUSE)],
+        [KeyboardButton(text=BTN_SAVED), KeyboardButton(text=BTN_APPLIED)],
+        [KeyboardButton(text=BTN_NOTIFY), KeyboardButton(text=BTN_RESUME if paused else BTN_PAUSE)],
         [KeyboardButton(text=BTN_HELP)],
     ]
     if is_admin:
@@ -50,15 +53,17 @@ def link_button(text: str, url: str) -> InlineKeyboardMarkup:
 
 
 def vacancy_kb(link: str | None, chat_id: int, message_id: int, draft: bool = False,
-               saved: bool = False) -> InlineKeyboardMarkup:
-    """Кнопки под вакансией: открыть, черновик отклика, сохранить, «не то»."""
+               saved: bool = False, applied: bool = False) -> InlineKeyboardMarkup:
+    """Кнопки под вакансией: открыть, черновики отклика, «откликнулся», сохранить, «не то»."""
     ref = f"{chat_id}:{message_id}"
     rows: list[list[InlineKeyboardButton]] = []
     if link:
         rows.append([InlineKeyboardButton(text="🔗 Открыть оригинал", url=link)])
-    second = []
     if draft:
-        second.append(InlineKeyboardButton(text="✍️ Отклик", callback_data=f"v:d:{ref}"))
+        rows.append([InlineKeyboardButton(text="✍️ Отклик", callback_data=f"v:d:{ref}"),
+                     InlineKeyboardButton(text="🇬🇧 Отклик на English", callback_data=f"v:e:{ref}")])
+    second = [InlineKeyboardButton(text="✅ Откликнулся ✔️" if applied else "✅ Откликнулся",
+                                   callback_data=f"v:a:{ref}")]
     if saved:
         second.append(InlineKeyboardButton(text="🗑 Убрать", callback_data=f"v:u:{ref}"))
     else:
@@ -66,6 +71,14 @@ def vacancy_kb(link: str | None, chat_id: int, message_id: int, draft: bool = Fa
         second.append(InlineKeyboardButton(text="👎 Не то", callback_data=f"v:n:{ref}"))
     rows.append(second)
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def notify_kb(quiet: bool, digest: bool, q_from: int, q_to: int, d_hour: int) -> InlineKeyboardMarkup:
+    on, off = "✅", "⬜️"
+    return inline([
+        [(f"{on if quiet else off} Тихие часы {q_from:02d}:00–{q_to:02d}:00", "nt:quiet")],
+        [(f"{on if digest else off} Утренний топ-5 в {d_hour:02d}:00", "nt:digest")],
+    ])
 
 
 def choose_kind() -> InlineKeyboardMarkup:

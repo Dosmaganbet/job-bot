@@ -99,6 +99,22 @@ CREATE TABLE IF NOT EXISTS saved (
     saved_at   INTEGER NOT NULL,
     PRIMARY KEY (user_id, chat_id, message_id)
 );
+-- «✅ Откликнулся»
+CREATE TABLE IF NOT EXISTS applied (
+    user_id    INTEGER NOT NULL,
+    chat_id    INTEGER NOT NULL,
+    message_id INTEGER NOT NULL,
+    applied_at INTEGER NOT NULL,
+    PRIMARY KEY (user_id, chat_id, message_id)
+);
+-- вакансии, найденные в тихие часы: придут утром
+CREATE TABLE IF NOT EXISTS pending (
+    user_id    INTEGER NOT NULL,
+    chat_id    INTEGER NOT NULL,
+    message_id INTEGER NOT NULL,
+    added_at   INTEGER NOT NULL,
+    PRIMARY KEY (user_id, chat_id, message_id)
+);
 -- служебные значения (когда был последний бэкап и т.п.)
 CREATE TABLE IF NOT EXISTS kv (
     name  TEXT PRIMARY KEY,
@@ -111,6 +127,8 @@ MIGRATIONS = {
     "users": {
         "profile": "TEXT NOT NULL DEFAULT ''",   # «кого ищу» обычными словами — для AI
         "about": "TEXT NOT NULL DEFAULT ''",     # «о себе» — для черновиков откликов
+        "quiet": "INTEGER NOT NULL DEFAULT 1",   # тихие часы: ночью не присылать, утром пачкой
+        "digest": "INTEGER NOT NULL DEFAULT 1",  # утренний дайджест «топ-5 за сутки»
     },
 }
 
@@ -123,6 +141,8 @@ class User:
     paused: bool
     profile: str = ""
     about: str = ""
+    quiet: bool = False
+    digest: bool = False
 
     @property
     def profile_ver(self) -> str:
@@ -134,7 +154,8 @@ def profile_version(profile: str) -> str:
 
 
 def _user(r) -> User:
-    return User(r["id"], r["name"], r["joined_at"], bool(r["paused"]), r["profile"] or "", r["about"] or "")
+    return User(r["id"], r["name"], r["joined_at"], bool(r["paused"]), r["profile"] or "", r["about"] or "",
+                bool(r["quiet"]), bool(r["digest"]))
 
 
 @dataclass
@@ -244,7 +265,7 @@ class Database:
 
     async def delete_user(self, user_id: int) -> bool:
         cur = await self._exec("DELETE FROM users WHERE id = ?", (user_id,))
-        for table in ("sent", "ai_scores", "dislikes", "saved"):
+        for table in ("sent", "ai_scores", "dislikes", "saved", "applied", "pending"):
             await self._exec(f"DELETE FROM {table} WHERE user_id = ?", (user_id,))
         return cur.rowcount > 0
 
@@ -254,6 +275,10 @@ class Database:
 
     async def set_about(self, user_id: int, about: str) -> None:
         await self._exec("UPDATE users SET about = ? WHERE id = ?", (about.strip(), user_id))
+
+    async def set_flag(self, user_id: int, flag: str, value: bool) -> None:
+        assert flag in ("quiet", "digest")
+        await self._exec(f"UPDATE users SET {flag} = ? WHERE id = ?", (int(value), user_id))
 
     async def active_users(self) -> dict[int, User]:
         rows = await self._all("SELECT * FROM users WHERE paused = 0")
@@ -454,6 +479,51 @@ class Database:
             "WHERE s.user_id = ? ORDER BY s.saved_at DESC LIMIT ?", (user_id, limit))
         return [StoredMessage(r["chat_id"], r["message_id"], r["date"], r["text"], r["text_hash"]) for r in rows]
 
+    # ---------- «Откликнулся» ----------
+    async def toggle_applied(self, user_id: int, chat_id: int, message_id: int) -> bool:
+        """Возвращает True, если отметка поставлена, False — если снята."""
+        cur = await self._exec("DELETE FROM applied WHERE user_id = ? AND chat_id = ? AND message_id = ?",
+                               (user_id, chat_id, message_id))
+        if cur.rowcount:
+            return False
+        await self._exec("INSERT INTO applied(user_id, chat_id, message_id, applied_at) VALUES (?, ?, ?, ?)",
+                         (user_id, chat_id, message_id, now()))
+        return True
+
+    async def list_applied(self, user_id: int, limit: int = 30) -> list[tuple[StoredMessage, int]]:
+        rows = await self._all(
+            "SELECT m.*, a.applied_at FROM applied a JOIN messages m ON m.chat_id = a.chat_id "
+            "AND m.message_id = a.message_id WHERE a.user_id = ? ORDER BY a.applied_at DESC LIMIT ?",
+            (user_id, limit))
+        return [(StoredMessage(r["chat_id"], r["message_id"], r["date"], r["text"], r["text_hash"]), r["applied_at"])
+                for r in rows]
+
+    # ---------- тихие часы ----------
+    async def add_pending(self, user_id: int, chat_id: int, message_id: int) -> None:
+        await self._exec("INSERT OR IGNORE INTO pending(user_id, chat_id, message_id, added_at) VALUES (?, ?, ?, ?)",
+                         (user_id, chat_id, message_id, now()))
+
+    async def take_pending(self, user_id: int) -> list[StoredMessage]:
+        rows = await self._all(
+            "SELECT m.* FROM pending p JOIN messages m ON m.chat_id = p.chat_id AND m.message_id = p.message_id "
+            "WHERE p.user_id = ? ORDER BY m.date", (user_id,))
+        await self._exec("DELETE FROM pending WHERE user_id = ?", (user_id,))
+        return [StoredMessage(r["chat_id"], r["message_id"], r["date"], r["text"], r["text_hash"]) for r in rows]
+
+    async def users_with_pending(self) -> list[int]:
+        return [r["user_id"] for r in await self._all("SELECT DISTINCT user_id FROM pending")]
+
+    async def top_sent(self, user_id: int, since: int, limit: int = 5) -> list[tuple[StoredMessage, int, str]]:
+        """Лучшие по оценке AI вакансии, отправленные человеку с момента since."""
+        rows = await self._all(
+            "SELECT m.*, sc.score, sc.reason FROM sent s "
+            "JOIN ai_scores sc ON sc.user_id = s.user_id AND sc.text_hash = s.text_hash "
+            "JOIN messages m ON m.chat_id = s.chat_id AND m.message_id = s.message_id "
+            "WHERE s.user_id = ? AND s.sent_at >= ? ORDER BY sc.score DESC, m.date DESC LIMIT ?",
+            (user_id, since, limit))
+        return [(StoredMessage(r["chat_id"], r["message_id"], r["date"], r["text"], r["text_hash"]),
+                 r["score"], r["reason"]) for r in rows]
+
     # ---------- служебные значения ----------
     async def kv_get(self, name: str, default: str = "") -> str:
         r = await self._one("SELECT value FROM kv WHERE name = ?", (name,))
@@ -490,7 +560,9 @@ class Database:
         # сохранённые вакансии («⭐») не удаляем, пока человек сам их не уберёт
         cur = await self._exec(
             "DELETE FROM messages WHERE date < ? AND NOT EXISTS (SELECT 1 FROM saved s "
-            "WHERE s.chat_id = messages.chat_id AND s.message_id = messages.message_id)", (cutoff,))
+            "WHERE s.chat_id = messages.chat_id AND s.message_id = messages.message_id) AND NOT EXISTS "
+            "(SELECT 1 FROM applied a WHERE a.chat_id = messages.chat_id AND a.message_id = messages.message_id)",
+            (cutoff,))
         await self._exec("DELETE FROM sent WHERE sent_at < ?", (cutoff,))
         await self._exec("DELETE FROM ai_cache WHERE created_at < ?", (cutoff,))
         await self._exec("DELETE FROM ai_scores WHERE created_at < ?", (cutoff,))

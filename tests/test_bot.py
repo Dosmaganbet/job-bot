@@ -290,6 +290,32 @@ async def test_vacancy_buttons(ha, ai_service):
     out = await ha.press(FRIEND, "v:s:-100555:99999")       # такой вакансии нет
     assert await ha.db.list_saved(FRIEND) != []
 
+    # отклик на английском
+    out = await ha.press(FRIEND, "v:e:-100555:7")
+    assert any("на английском" in t and "Hello! I am Друг" in t for t in out)
+
+    # «Откликнулся» + «Мои отклики»
+    out = await ha.say(FRIEND, kb.BTN_APPLIED)
+    assert any("Пока пусто" in t for t in out)
+    await ha.press(FRIEND, "v:a:-100555:7")
+    assert [m.message_id for m, _ in await ha.db.list_applied(FRIEND)] == [7]
+    await ha.say(FRIEND, kb.BTN_APPLIED)
+    await ai_service.sender.join()
+    await ha.press(FRIEND, "v:a:-100555:7")                  # повторное нажатие снимает отметку
+    assert await ha.db.list_applied(FRIEND) == []
+
+
+async def test_notify_toggles(ha):
+    await friend(ha)
+    me = await ha.db.get_user(FRIEND)
+    assert me.quiet and me.digest                           # по умолчанию включены
+    out = await ha.say(FRIEND, kb.BTN_NOTIFY)
+    assert any("Тихие часы" in t for t in out)
+    await ha.press(FRIEND, "nt:quiet")
+    await ha.press(FRIEND, "nt:digest")
+    me = await ha.db.get_user(FRIEND)
+    assert not me.quiet and not me.digest
+
 
 async def test_open_access_mode(db, service, sender):
     h = Harness(db, service, sender, access_mode="open", max_users=2)

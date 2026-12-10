@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from collections import defaultdict
 from dataclasses import dataclass
 from html import escape
@@ -18,7 +19,7 @@ from .ai import AIUnavailable, Analysis, ProfileCtx, SmartAI
 from .bot.keyboards import vacancy_kb
 from .db import Database, StoredMessage, User, now
 from .filters import UserFilter, match
-from .formatting import render_vacancy
+from .formatting import message_link, render_vacancy
 from .sender import Outgoing, Sender
 from .textutil import Fingerprint, dedup_key, fingerprint, near_duplicate, tokenize
 
@@ -32,6 +33,14 @@ BATCH_SIZE = 10          # сколько вакансий оценивать о
 BATCH_CALLS = 6          # ... и сколько таких запросов максимум за раз
 PROFILES_PER_CALL = 12   # сколько профилей проверять одним запросом к AI
 DUP_WINDOW = 7 * 86400   # почти одинаковые вакансии ищем среди сообщений за 7 дней
+
+
+def plural(n: int) -> str:
+    if n % 10 == 1 and n % 100 != 11:
+        return "вакансия"
+    if 2 <= n % 10 <= 4 and not 12 <= n % 100 <= 14:
+        return "вакансии"
+    return "вакансий"
 
 
 @dataclass
@@ -78,7 +87,12 @@ class DupIndex:
 class VacancyService:
     def __init__(self, db: Database, sender: Sender, admin_id: int,
                  lookback_days: int = 3, max_backlog: int = 50,
-                 ai: SmartAI | None = None, ai_min_score: int = 5):
+                 ai: SmartAI | None = None, ai_min_score: int = 5,
+                 tz_offset: int = 5, quiet_start: int = 0, quiet_end: int = 0, clock=None):
+        self.tz_offset = tz_offset
+        self.quiet_start = quiet_start
+        self.quiet_end = quiet_end
+        self.clock = clock or now
         self.db = db
         self.sender = sender
         self.admin_id = admin_id
@@ -87,11 +101,26 @@ class VacancyService:
         self.ai = ai
         self.ai_min_score = ai_min_score
         self.dups = DupIndex()
+        self.ocr_daily_limit = 300
+        self._ocr_used: list = ["", 0]
         self._index_lock = asyncio.Lock()
 
     @property
     def ai_on(self) -> bool:
         return bool(self.ai and self.ai.configured)
+
+    # ---------- время ----------
+    def local_hour(self) -> int:
+        return ((self.clock() + self.tz_offset * 3600) // 3600) % 24
+
+    def local_day(self) -> str:
+        return time.strftime("%Y-%m-%d", time.gmtime(self.clock() + self.tz_offset * 3600))
+
+    def is_quiet_now(self) -> bool:
+        h, a, b = self.local_hour(), self.quiet_start, self.quiet_end
+        if a == b:
+            return False
+        return a <= h < b if a < b else (h >= a or h < b)
 
     # ---------- приём сообщений ----------
     async def _ensure_index(self) -> None:
@@ -235,9 +264,14 @@ class VacancyService:
                 await self.db.put_score(user.id, chunk[i - 1].text_hash, user.profile_ver, sc, why)
 
     # ---------- отправка ----------
-    async def _enqueue(self, uid: int, m: StoredMessage, flt: UserFilter, info: Analysis | None = None) -> bool:
+    async def _enqueue(self, uid: int, m: StoredMessage, flt: UserFilter, info: Analysis | None = None,
+                       quiet: bool = False) -> bool:
         if not await self.db.reserve_sent(uid, m):
             return False
+        if quiet:   # тихие часы: отложим до утра
+            await self.db.add_pending(uid, m.chat_id, m.message_id)
+            await self.db.incr("quiet_held")
+            return True
         source = await self.db.get_source(m.chat_id)
         score = info.scores.get(uid) if info else None
         text, link = render_vacancy(m, source, flt, info, score)
@@ -275,15 +309,17 @@ class VacancyService:
             matches = {uid: items[-self.max_backlog * 2:] for uid, items in matches.items()}
         infos = await self._ai_for(matches, users, BACKLOG_AI_BUDGET if backlog else None)
         total = 0
+        night = self.is_quiet_now()
         for uid, items in matches.items():
             flt = filters[uid]
+            quiet = night and bool(users.get(uid) and users[uid].quiet)
             items = await self._filter_by_ai(uid, items, users, infos)
             if backlog:
                 items = items[-self.max_backlog:]   # самые свежие
-                if len(items) >= BACKLOG_HEADER_MIN:
+                if len(items) >= BACKLOG_HEADER_MIN and not quiet:
                     self.sender.put(Outgoing(uid, f"🗂 Найдено {len(items)} вакансий за время простоя. Присылаю…"))
             for m in items:
-                if await self._enqueue(uid, m, flt, infos.get(m.text_hash)):
+                if await self._enqueue(uid, m, flt, infos.get(m.text_hash), quiet=quiet):
                     total += 1
         return total
 
@@ -317,6 +353,88 @@ class VacancyService:
             self.sender.put(Outgoing(uid, text, link,
                                      markup=vacancy_kb(link, m.chat_id, m.message_id, draft=self.ai_on, saved=True)))
         return len(items)
+
+    async def _render_again(self, uid: int, m: StoredMessage, flt: UserFilter, **kb) -> None:
+        source = await self.db.get_source(m.chat_id)
+        cached = await self.db.get_ai(m.text_hash)
+        info = Analysis.from_cache(cached) if cached else None
+        user = await self.db.get_user(uid)
+        score = (await self.db.get_scores(m.text_hash, {uid: user})).get(uid) if user else None
+        text, link = render_vacancy(m, source, flt, info, score)
+        self.sender.put(Outgoing(uid, text, link,
+                                 markup=vacancy_kb(link, m.chat_id, m.message_id, draft=self.ai_on, **kb)))
+
+    async def flush_pending(self) -> int:
+        """Утро: присылает вакансии, отложенные в тихие часы, одной пачкой."""
+        total = 0
+        for uid in await self.db.users_with_pending():
+            items = await self.db.take_pending(uid)
+            if not items:
+                continue
+            flt = await self.db.get_filter(uid)
+            word = plural(len(items))
+            self.sender.put(Outgoing(uid, f"🌅 Доброе утро! За ночь нашлось {len(items)} {word}. Присылаю 👇"))
+            for m in items[-self.max_backlog:]:
+                await self._render_again(uid, m, flt)
+                total += 1
+        return total
+
+    async def send_digest(self, uid: int) -> bool:
+        """Утренний дайджест: 5 лучших по оценке AI вакансий за сутки."""
+        top = await self.db.top_sent(uid, self.clock() - 86400, 5)
+        if not top:
+            return False
+        lines = ["🏆 <b>Топ-5 вакансий за сутки</b> (по оценке AI для вас)", ""]
+        for i, (m, score, reason) in enumerate(top, 1):
+            title = escape(await self.title_of(m))
+            link = await self._link(m)
+            name = f'<a href="{link}">{title}</a>' if link else title
+            lines.append(f"{i}. 🎯 {score}/10 — {name}")
+            if reason:
+                lines.append(f"    <i>{escape(reason[:150])}</i>")
+        lines += ["", "Откликнулись? Жмите «✅ Откликнулся» под вакансией — список в «✅ Мои отклики»."]
+        self.sender.put(Outgoing(uid, "\n".join(lines)))
+        return True
+
+    async def send_applied(self, uid: int, limit: int = 30) -> int:
+        """«✅ Мои отклики»: список, куда человек уже откликнулся."""
+        items = await self.db.list_applied(uid, limit)
+        if not items:
+            return 0
+        lines = [f"✅ <b>Мои отклики</b> — {len(items)}", ""]
+        for i, (m, at) in enumerate(items, 1):
+            title = escape(await self.title_of(m))
+            link = await self._link(m)
+            name = f'<a href="{link}">{title}</a>' if link else title
+            when = time.strftime("%d.%m", time.gmtime(at + self.tz_offset * 3600))
+            lines.append(f"{i}. {when} — {name}")
+        lines += ["", "Чтобы убрать отметку — нажмите «✅ Откликнулся ✔️» под вакансией ещё раз."]
+        self.sender.put(Outgoing(uid, "\n".join(lines)))
+        return len(items)
+
+    async def _link(self, m: StoredMessage) -> str | None:
+        source = await self.db.get_source(m.chat_id)
+        return message_link(m.chat_id, m.message_id, source.username if source else None)
+
+    # ---------- картинки ----------
+    async def read_image(self, image: bytes, caption: str) -> str:
+        """Текст с картинки через AI. Пустая строка — если не вышло или лимит на день исчерпан."""
+        if not (self.ai_on and self.ai.llm.has_vision()) or not self.ocr_left():
+            return ""
+        try:
+            text = await self.ai.read_image(image, caption)
+        except AIUnavailable:
+            await self.db.incr("ocr_failed")
+            return ""
+        self._ocr_used[1] += 1
+        await self.db.incr("ocr_done")
+        return text
+
+    def ocr_left(self) -> bool:
+        day = self.local_day()
+        if self._ocr_used[0] != day:
+            self._ocr_used = [day, 0]
+        return self._ocr_used[1] < self.ocr_daily_limit
 
     async def title_of(self, m: StoredMessage) -> str:
         cached = await self.db.get_ai(m.text_hash)
