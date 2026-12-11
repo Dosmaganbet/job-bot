@@ -196,9 +196,15 @@ class Reader:
             m = await self.service.ingest(await self._incoming(event.message))
             if m:
                 await self.service.deliver([m])
-        except Exception:
+        except Exception as e:
             log.exception("Ошибка при обработке нового сообщения")
-            self.alert("handler", "Ошибка при обработке нового сообщения, подробности в логах")
+            try:
+                src = await self.db.get_source(event.chat_id)
+            except Exception:
+                src = None
+            self.alert("handler", "Ошибка при обработке сообщения из «"
+                       f"{src.title if src else event.chat_id}»: {type(e).__name__}: {str(e)[:200]}. "
+                       "Остальные сообщения обрабатываются как обычно.")
 
     async def _on_edit(self, event) -> None:
         if event.chat_id not in self.source_ids:
