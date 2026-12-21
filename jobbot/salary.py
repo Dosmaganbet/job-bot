@@ -107,7 +107,7 @@ def parse_salary(text: str) -> Salary | None:
         values.append(value)
     if currency in ("USD", "EUR", "GBP") and period == "month" and min(values) >= 20_000:
         period = "year"           # «$80 000» в зарубежных вакансиях — это в год
-    kzt = [to_kzt(v, currency, period) for v in values]
+    kzt = [_monthly(v, currency, period) for v in values]
     kzt = [v for v in kzt if MIN_KZT <= v <= MAX_KZT]
     if not kzt:
         return None
@@ -116,6 +116,17 @@ def parse_salary(text: str) -> Salary | None:
     if "от" in t.split() and len(kzt) == 1 and re.search(r"\bдо\b", t) is None:
         high = low                 # «от 250 000» — знаем только нижнюю границу
     return Salary(low, high)
+
+
+PLAUSIBLE_KZT = 5_000_000   # больше в месяц — скорее ошибка периода («до 800 000 в месяц» при «35 000 в день»)
+
+
+def _monthly(amount: float, currency: str, period: str) -> int:
+    """В тенге за месяц; если после пересчёта периода выходит нереально много — сумма, видимо, уже месячная."""
+    v = to_kzt(amount, currency, period)
+    if (period or "month") not in ("month", "year") and v > PLAUSIBLE_KZT:
+        return to_kzt(amount, currency, "month")
+    return v
 
 
 def find_salary_text(text: str) -> str:
@@ -137,7 +148,7 @@ def salary_of(info, text: str = "") -> Salary | None:
         lo, hi = getattr(info, "salary_min", 0) or 0, getattr(info, "salary_max", 0) or 0
         if lo or hi:
             cur, per = getattr(info, "currency", "") or "KZT", getattr(info, "salary_period", "") or "month"
-            vals = [to_kzt(v, cur, per) for v in (lo, hi) if v]
+            vals = [_monthly(v, cur, per) for v in (lo, hi) if v]
             vals = [v for v in vals if MIN_KZT <= v <= MAX_KZT]
             if vals:
                 return Salary(min(vals), max(vals))

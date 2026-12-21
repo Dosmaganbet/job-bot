@@ -349,3 +349,17 @@ async def test_download_reads_whole_feed_in_chunks():
     assert data == big
     title, items = parse_feed(data)
     assert len(items) == 3
+
+
+def test_salary_mixed_periods_not_inflated():
+    from types import SimpleNamespace as NS
+    info = NS(salary_min=35000, salary_max=800000, currency="KZT", salary_period="day", salary="")
+    s = salary_of(info)
+    assert s.low == 770_000 and s.high == 800_000
+    assert parse_salary("от 35000 ₸ в день до 800000 ₸ в месяц").high <= 1_000_000
+
+
+def test_long_profile_is_not_cut_for_ai():
+    from jobbot.ai import ANALYZE_SYSTEM, PROFILE_CHARS
+    assert PROFILE_CHARS >= 1000
+    assert "не подходит: X" in ANALYZE_SYSTEM
