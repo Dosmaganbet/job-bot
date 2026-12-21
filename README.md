@@ -7,6 +7,13 @@ and helps to apply.
 Running 24/7 on Oracle Cloud (Always Free) since December 2026. Built for my own internship search
 and used by friends.
 
+| Bot profile | Vacancy card | Settings |
+|---|---|---|
+| <img src="docs/img/profile.png" width="260"> | <img src="docs/img/vacancy.png" width="300"> | <img src="docs/img/settings.png" width="270"> |
+
+The vacancy above was posted as an image: the bot read its text (OCR), scored it 9/10 for the profile
+and added buttons for a reply draft, an English draft, interview prep, "Applied", save and "Not for me".
+
 ## What it does
 
 - **Reads 35+ Telegram job channels** and remote-job sites (RSS), including vacancies posted as images (OCR).
