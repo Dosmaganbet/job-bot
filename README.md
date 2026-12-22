@@ -7,17 +7,19 @@ and helps to apply.
 Running 24/7 on Oracle Cloud (Always Free) since December 2026. Built for my own internship search
 and used by friends.
 
-| Bot profile | Vacancy card | Settings |
-|---|---|---|
-| <img src="docs/img/profile.png" width="260"> | <img src="docs/img/vacancy.png" width="300"> | <img src="docs/img/settings.png" width="270"> |
+![Search, vacancy list, vacancy card and New Year mode](docs/img/screens.png)
 
-The vacancy above was posted as an image: the bot read its text (OCR), scored it 9/10 for the profile
-and added buttons for a reply draft, an English draft, interview prep, "Applied", save and "Not for me".
+Rendered from the bot's real messages with sample data (company names are made up).
 
 ## What it does
 
+- **Search in one message**: write or say "Student, looking for a SOC internship in Astana or remote, from 200k",
+  or pick a profession, city, experience and salary with buttons. No keyword syntax needed.
+- **Vacancy feed**: new, best and recent vacancies in one list, with a card for each and one-tap contact.
+- **Rental mode**: time-limited invites, expiry reminders and optional Telegram Stars payments (off by default).
+- **New Year mode**: festive look, daily gift and prediction, personal year results. Per user or for everyone.
 - **Reads 35+ Telegram job channels** and remote-job sites (RSS), including vacancies posted as images (OCR).
-- **Filters by keywords** (with Russian and Kazakh word forms) and then by **AI fit score 0-10** against
+- **Filters by keywords** picked automatically (with Russian and Kazakh word forms) and then by **AI fit score 0-10** against
   a profile written in plain words, e.g. "3rd-year cybersecurity student, looking for a SOC internship in Astana".
 - **Scam warnings**: unrealistic pay, prepayment, "work in your phone" and similar patterns.
 - **Duplicate detection**: the same vacancy reposted in several channels arrives once, even if slightly edited.
@@ -36,9 +38,9 @@ and added buttons for a reply draft, an English draft, interview prep, "Applied"
 | Channel reader | Telethon (user session, read-only) |
 | AI | Groq and Google Gemini via an OpenAI-compatible API, with fallback and rate limiting |
 | Storage | SQLite (aiosqlite, WAL) |
-| Deploy | Docker Compose on Oracle Cloud VM, one-click deploy script from Windows |
+| Deploy | Docker Compose on Oracle Cloud VM, one-click update from Windows |
 | Monitoring | healthchecks.io heartbeat, admin alerts in Telegram |
-| Tests | pytest, 110+ tests, Telegram not needed |
+| Tests | pytest, 150+ tests, including a robot that presses every button; Telegram not needed |
 
 ## How it works
 

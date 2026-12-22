@@ -46,7 +46,7 @@ ABOUT_ASK = ("🙋 <b>Пара слов о вас</b>\n\nНужно один р�
 
 # ---------- список ----------
 def tab_rows(mode: str, counts: dict[str, int]) -> list:
-    tabs = [kb.btn(("· " if m == mode else "") + label + (f" {counts[m]}" if m == "new" and counts[m] else ""),
+    tabs = [kb.btn(label + (f" {counts[m]}" if m == "new" and counts[m] else ""),
                    f"b:l:{m}:0", kb.BLUE if m == mode else None) for m, label in TABS if counts[m]]
     return tabs if len(tabs) > 1 else []
 
@@ -97,11 +97,12 @@ async def list_view(service: VacancyService, me: User, mode: str, page: int,
         if mode != "saved" and await service.db.is_saved(me.id, it.chat_id, it.message_id):
             marks += "⭐️ "
         points = f"{theme.score_icon}{it.score} · " if it.score is not None else ""
-        lines.append(f"{n}. {marks}{points}{it.brief.short(it.link)}")
-    lines += ["", "👇 Нажмите номер, чтобы открыть вакансию"]
+        lines += [f"{n}. {marks}{points}{it.brief.short(it.link)}", ""]
+    lines += ["👇 Нажмите номер, чтобы открыть вакансию"]
     numbers = [kb.btn(str(n), f"b:o:{mode}:{n - 1}")
                for n in range(page * PER_PAGE + 1, page * PER_PAGE + len(chunk) + 1)]
-    rows = kb.grid(numbers, 4) + [kb.pager(page, pages, f"b:l:{mode}:")]
+    per_row = len(numbers) if len(numbers) <= 5 else (len(numbers) + 1) // 2
+    rows = kb.grid(numbers, per_row) + [kb.pager(page, pages, f"b:l:{mode}:")]
     if mode in counts:
         rows.append(tab_rows(mode, counts))
         rows.append([kb.btn("🔄 Обновить", "b:l:fresh:0"), kb.HOME])

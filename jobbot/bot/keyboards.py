@@ -155,7 +155,7 @@ def vacancy_kb(link: str | None, chat_id: int, message_id: int, draft: bool = Fa
                        url_btn("🔗 Оригинал", link) if link and not (contact and contact.value == link) else None) if b]
     rows = [top]
     if draft:
-        rows.append([btn("✍️ Написать отклик", f"v:d:{ref}"), btn("🎤 Интервью", f"v:p:{ref}")])
+        rows.append([btn("✍️ Составить отклик", f"v:d:{ref}"), btn("🎤 Интервью", f"v:p:{ref}")])
     rows.append([apply_button(ref, applied), save_button(ref, saved), btn("👎", f"v:n:{ref}")])
     if nav:
         rows.append(nav)
