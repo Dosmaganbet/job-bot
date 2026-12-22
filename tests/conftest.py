@@ -1,4 +1,5 @@
 import asyncio
+import re
 
 import pytest
 
@@ -64,6 +65,8 @@ class FakeAI:
         self.calls = 0
         self.down = False
         self.scores = {}          # uid -> оценка
+        self.contact = ""         # какой контакт «нашёл» AI; "text" — первое @имя из текста
+        self.reply = "Здравствуйте! Меня заинтересовала вакансия. Знаю Linux и сети, быстро учусь. Готов созвониться."
         self.heard = "Ищу стажировку SOC в Астане"
         self.llm = type("L", (), {"has_vision": lambda self: True, "vision_ready": lambda self: True})()
 
@@ -79,11 +82,15 @@ class FakeAI:
             raise AIUnavailable("down")
         self.calls += 1
         low = text.lower()
+        contact = "@hr" if "@hr" in low else ""
+        if self.contact:
+            names = re.findall(r"@\w{5,}", text)
+            contact = self.contact if self.contact != "text" else names[0] if names else ""
         a = Analysis(is_vacancy="резюме" not in low, scam="в день" in low,
                      scam_reason="обещают большой доход без опыта" if "в день" in low else "",
                      title=text.splitlines()[0][:40], city="Астана" if "астан" in low else "",
                      level="junior" if "junior" in low else "", summary="Суть: " + text[:30],
-                     contact="@hr" if "@hr" in low else "",
+                     contact=contact,
                      skills=(["Linux", "SIEM"] if "soc" in low else []) + (["Python"] if "python" in low else []))
         for uid in profiles:
             a.scores[uid] = (self.scores.get(uid, 8), "тест")
@@ -96,10 +103,15 @@ class FakeAI:
         return {"profile": "Ищет: " + profile, "include": ["soc", "pentest"], "exclude": ["senior"],
                 "required": []}
 
-    async def draft_reply(self, vacancy, about, name, lang="auto", again=False):
+    async def draft_reply(self, vacancy, about, name, lang="auto", again=False, attached=False):
         if self.down:
             from jobbot.ai import AIUnavailable
             raise AIUnavailable("down")
+        if attached:
+            self.drafts = getattr(self, "drafts", 0) + 1
+            if lang == "en":
+                return "Hello! I am interested in this position. I know Linux and networks. I can have a call any time."
+            return self.reply.pop(0) if isinstance(self.reply, list) else self.reply
         if lang == "en":
             return f"Hello! I am {name}."
         return f"Здравствуйте! Я {name}. {about[:20]}" + (" (вариант 2)" if again else "")

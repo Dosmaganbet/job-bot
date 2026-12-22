@@ -24,6 +24,7 @@ from .db import Database, StoredMessage, User, is_feed, now
 from .filters import UserFilter, text_line
 from .formatting import Brief, brief, clean_title, find_contact, first_line, message_link, render_vacancy
 from .presets import geo_ok, place_ids
+from .reply import original, telegram_names
 from .salary import fmt_kzt, median_kzt, salary_of
 from .sender import Outgoing, Sender
 from .textutil import Fingerprint, dedup_key, fingerprint, near_duplicate, tokenize
@@ -447,9 +448,13 @@ class VacancyService:
         score = info.scores.get(user.id) if info else None
         text, link = render_vacancy(m, source, flt, info, score, self.theme_for(user), self.tz_offset)
         ref = (user.id, m.chat_id, m.message_id)
+        contact = find_contact(info.contact if info else "")
+        applied = await self.db.is_applied(*ref)
+        # «🚀 Откликнуться» — только владельцу и только если @имя написал автор вакансии, а не придумал AI
+        send = user.id == self.admin_id and self.ai_on and not applied and contact is not None and \
+            contact.kind == "telegram" and contact.value.lower() in telegram_names(original(m.text))
         kb = vacancy_kb(link, m.chat_id, m.message_id, draft=self.ai_on, saved=await self.db.is_saved(*ref),
-                        applied=await self.db.is_applied(*ref), contact=find_contact(info.contact if info else ""),
-                        nav=nav)
+                        applied=applied, contact=contact, nav=nav, send=send)
         return text, kb, link
 
     async def cached_info(self, m: StoredMessage, user: User | None = None) -> Analysis | None:

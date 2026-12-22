@@ -282,7 +282,10 @@ def settings_view(me: User, settings: Settings, service: VacancyService) -> tupl
             f"{' (нужен AI)' if not service.ai_on else ' (входит в подборку)' if me.delivery != 'now' else ''}\n"
             f"📊 <b>Итоги недели</b> — по воскресеньям в {settings.weekly_hour:02d}:00\n"
             "⏰ <b>Спрашивать об ответе</b> — через 6 дней после отклика")
-    return text, kb.settings_kb(me, service.quiet_hours(me), theme)
+    owner = me.id == settings.admin_id
+    if owner:
+        text += "\n🚀 <b>Отклики</b> — пишу работодателям от вашего имени и прикладываю резюме"
+    return text, kb.settings_kb(me, service.quiet_hours(me), theme, owner)
 
 
 @router.message(F.text.in_({kb.OLD_NOTIFY, kb.OLD_NOTIFY2}))

@@ -121,7 +121,7 @@ def home_kb(user: User, is_admin: bool, theme: Theme, fresh: int) -> InlineKeybo
     if theme.ny:
         rows[-1].append(btn("🎄 Новый год", "ny:home"))
     if is_admin:
-        rows.append([btn("🛠 Управление ботом", "adm:home")])
+        rows.append([btn("🚀 Отклики", "otk:home"), btn("🛠 Управление ботом", "adm:home")])
     return markup(rows)
 
 
@@ -148,12 +148,13 @@ def save_button(ref: str, saved: bool) -> InlineKeyboardButton:
 
 def vacancy_kb(link: str | None, chat_id: int, message_id: int, draft: bool = False, saved: bool = False,
                applied: bool = False, contact: Contact | None = None,
-               nav: list[InlineKeyboardButton] | None = None) -> InlineKeyboardMarkup:
-    """Кнопки под вакансией: написать, открыть, AI-помощь, отметки; nav — листание списка."""
+               nav: list[InlineKeyboardButton] | None = None, send: bool = False) -> InlineKeyboardMarkup:
+    """Кнопки под вакансией: написать, открыть, AI-помощь, отметки; nav — листание списка.
+    send — «🚀 Откликнуться» (бот напишет сам), только у владельца."""
     ref = f"{chat_id}:{message_id}"
     top = [b for b in (contact_button(contact),
                        url_btn("🔗 Оригинал", link) if link and not (contact and contact.value == link) else None) if b]
-    rows = [top]
+    rows = [[btn("🚀 Откликнуться", f"otk:new:{ref}", BLUE)] if send else [], top]
     if draft:
         rows.append([btn("✍️ Составить отклик", f"v:d:{ref}"), btn("🎤 Интервью", f"v:p:{ref}")])
     rows.append([apply_button(ref, applied), save_button(ref, saved), btn("👎", f"v:n:{ref}")])
@@ -269,7 +270,7 @@ DELIVERY = {"now": ("⚡️ Сразу", "сразу, как выходят"), "
 QUIET_CHOICES = ((22, 7), (22, 8), (23, 7), (23, 8), (23, 9), (0, 8), (0, 9), (1, 10))
 
 
-def settings_kb(user: User, quiet: tuple[int, int], theme: Theme) -> InlineKeyboardMarkup:
+def settings_kb(user: User, quiet: tuple[int, int], theme: Theme, owner: bool = False) -> InlineKeyboardMarkup:
     def flag(text: str, name: str) -> InlineKeyboardButton:
         on = getattr(user, name)
         return btn(("✅ " if on else "▫️ ") + text, f"nt:{name}")
@@ -280,6 +281,7 @@ def settings_kb(user: User, quiet: tuple[int, int], theme: Theme) -> InlineKeybo
         [flag("Утренний топ-5", "digest"), flag("Итоги недели", "weekly")],
         [flag("Спрашивать об ответе", "remind")],
         [btn(f"🎄 Новогодний режим: {'включён' if theme.ny else 'выключен'}", "nt:theme", GREEN if theme.ny else None)],
+        [btn("🚀 Отклики", "otk:home"), btn("📎 Моё резюме", "cv:home")] if owner else [],
         [HOME],
     ])
 

@@ -102,6 +102,52 @@ async def test_user_without_ai(db, service, sender, seed):
     assert len(await crawl(h, FRIEND, STARTS["user"], 300, seed)) > 70
 
 
+@pytest.mark.parametrize("seed", range(4))
+async def test_owner_presses_everything_in_outreach(db, ai_service, sender, fake_ai, seed):
+    """«🚀 Отклики» и «📎 Моё резюме»: робот нажимает всё подряд, между нажатиями работает отправка."""
+    fake_ai.contact = "text"
+    h = Harness(db, ai_service, sender)
+    ai_service.clock = lambda: now() // 86400 * 86400 + 7 * 3600        # 12:00 по Астане
+    h.outreach.cv.save("ru" if seed % 2 else "en", b"%PDF-1.7 startxref %%EOF")
+    await world(h, ADMIN, theme="on" if seed % 2 else "off")
+    for name in ("hr_kaspi", "hr_two", "hr_three"):
+        h.account.person(name)
+    for i, text in enumerate(("SOC аналитик, писать @hr_two", "SOC инженер <L2> & Co, писать @hr_three",
+                              "SOC analyst, English, contact @hr_kaspi"), 50):
+        m = await ai_service.ingest(Incoming(GROUP, i, now() - 3000, text))
+        await ai_service.ai_info(m, {ADMIN: await db.get_user(ADMIN)})
+    await h.outreach.build_pack()
+    if seed == 3:                                                       # один отклик «завис» на отправке
+        a = (await h.outreach.drafts())[0]
+        await db.move_application(a.id, "draft", status="sending", note="unsure", test=0, sent_at=now())
+    pressed: dict[str, int] = {}
+    rnd = random.Random(seed)
+    for step in range(260):
+        if step % 40 == 39 and not h.outreach.cv.any():                 # робот удалил резюме — вернём
+            h.outreach.cv.save("ru", b"%PDF-1.7 startxref %%EOF")
+        if step % 9 == 0:
+            await h.press(ADMIN, rnd.choice(("otk:home", "otk:pack", "otk:hand", "cv:home", f"otk:new:{GROUP}:50")))
+        if step % 7 == 0:
+            h.outreach.opt.next_at = 0
+            await h.outreach.tick()
+        options = [(m, b) for m in h.visible(ADMIN)[-3:] if m.reply_markup for row in m.reply_markup.inline_keyboard
+                   for b in row if (b.callback_data or "").removeprefix("n:").startswith(("otk:", "cv:"))]
+        if not options:                                                 # на экране только файлы и ответы без кнопок
+            await h.press(ADMIN, "otk:home")
+            continue
+        least = min(pressed.get(kind(b.callback_data), 0) for _, b in options)
+        m, b = rnd.choice([o for o in options if pressed.get(kind(o[1].callback_data), 0) == least])
+        pressed[kind(b.callback_data)] = pressed.get(kind(b.callback_data), 0) + 1
+        before = len(h.session.requests)
+        await h.press(ADMIN, b.callback_data, m)
+        assert any(isinstance(r, AnswerCallbackQuery) for r in h.session.requests[before:]), f"«{b.text}» без ответа"
+        assert "старого сообщения" not in h.toast, b.callback_data
+        h.session.messages = dict(list(h.session.messages.items())[-20:])
+    assert len(pressed) > 25, sorted(pressed)
+    assert all(s.to == "me" or s.to in h.account.people for s in h.account.sent)
+    await sender.join()
+
+
 @pytest.mark.parametrize("seed", range(2))
 async def test_admin_presses_everything(db, ai_service, sender, seed):
     h = Harness(db, ai_service, sender)

@@ -22,3 +22,6 @@ __pycache__/
 .vscode/
 .idea/
 *.tgz
+
+# Резюме владельца (лежат в data/cv на сервере)
+*.pdf

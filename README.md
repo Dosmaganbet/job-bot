@@ -25,6 +25,10 @@ Rendered from the bot's real messages with sample data (company names are made u
 - **Duplicate detection**: the same vacancy reposted in several channels arrives once, even if slightly edited.
 - **Help with applying**: reply drafts (also in English), interview prep with likely questions and simple
   answers, "Applied" tracking with a follow-up after 6 days and an application funnel.
+- **Applying for the owner** (bot owner only, test mode by default): finds vacancies scored 8+, writes a short reply from
+  the owner's facts, attaches a PDF CV and sends it to the employer in Telegram from the owner's account. Daily batch
+  approved with one tap, optional autopilot with a 30-minute cancel window, strict limits (5 a day, one person once in
+  60 days), instant stop on any Telegram restriction.
 - **Digests**: quiet hours at night, morning top-5, weekly report with the most requested skills and
   median salary, resume tips based on real vacancies.
 - **Admin tools**: invite codes, source management, suggestions of new channels found in vacancy posts,
@@ -35,12 +39,13 @@ Rendered from the bot's real messages with sample data (company names are made u
 | Part | Technology |
 |---|---|
 | Bot | Python 3.12, aiogram 3 |
-| Channel reader | Telethon (user session, read-only) |
+| Channel reader | Telethon (user session); `reader.py` only reads |
+| Applications | Same session, separate module `messenger.py`: one kind of message, "PDF + text" |
 | AI | Groq and Google Gemini via an OpenAI-compatible API, with fallback and rate limiting |
 | Storage | SQLite (aiosqlite, WAL) |
 | Deploy | Docker Compose on Oracle Cloud VM, one-click update from Windows |
 | Monitoring | healthchecks.io heartbeat, admin alerts in Telegram |
-| Tests | pytest, 150+ tests, including a robot that presses every button; Telegram not needed |
+| Tests | pytest, 270+ tests, including a robot that presses every button; Telegram not needed |
 
 ## How it works
 
@@ -63,8 +68,12 @@ If AI is unavailable, the bot keeps working on keywords only.
 ## Security and privacy
 
 - Secrets live only in `.env` on the server; nothing secret is in this repository.
-- The reader session is never copied anywhere; it only reads the chosen source channels and ignores
-  private chats.
+- The reader session is never copied anywhere; the reader takes only the chosen source channels and ignores
+  private chats, including employers' answers.
+- The bot writes from the owner's account only in the "Applications" section, only for the owner (`ADMIN_ID`), and in test
+  mode everything goes to the owner's own Saved Messages. The recipient's @username must be literally present in the
+  vacancy text; the reply text is checked by code for made-up links, codes and requests injected by the vacancy.
+- The CV is stored in `data/cv/` on the server and never gets into git, the Docker image or database backups.
 - Tokens and phone numbers are masked in logs.
 
 ## Run it yourself
@@ -86,7 +95,7 @@ python main.py --test        # filter test mode without Telegram
 
 Telegram-бот, который читает больше 35 каналов с вакансиями в Казахстане и сайты удалённой работы и
 присылает каждому только подходящее. AI оценивает каждую вакансию по профилю от 0 до 10, предупреждает
-о мошенничестве, пишет черновик отклика и готовит к собеседованию. Работает круглосуточно на бесплатном
-сервере Oracle Cloud. Полная инструкция: [docs/setup.md](docs/setup.md).
+о мошенничестве, пишет черновик отклика и готовит к собеседованию. Владельцу бот ещё и сам отправляет отклики
+с резюме (по умолчанию в тестовом режиме). Работает круглосуточно на бесплатном сервере Oracle Cloud. Полная инструкция: [docs/setup.md](docs/setup.md).
 
 Author: Doskhan Dosmaganbet, cybersecurity student at Astana IT University.

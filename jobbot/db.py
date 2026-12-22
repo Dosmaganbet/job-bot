@@ -156,6 +156,35 @@ CREATE TABLE IF NOT EXISTS kv (
     name  TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+-- отклики, которые бот отправляет от имени владельца (см. outreach.py)
+CREATE TABLE IF NOT EXISTS outreach (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id    INTEGER NOT NULL,
+    chat_id    INTEGER NOT NULL,
+    message_id INTEGER NOT NULL,
+    text_hash  TEXT NOT NULL,
+    title      TEXT NOT NULL DEFAULT '',
+    kind       TEXT NOT NULL,                 -- telegram — отправит бот; email / phone / link — только показать
+    contact    TEXT NOT NULL,                 -- @имя без @ и в нижнем регистре, почта, телефон или ссылка
+    text       TEXT NOT NULL DEFAULT '',      -- текст отклика
+    lang       TEXT NOT NULL DEFAULT 'ru',    -- язык вакансии: ru / kk / en (какое резюме приложить)
+    mode       TEXT NOT NULL DEFAULT 'pack',  -- pack — пачка, auto — автомат, card — из карточки вакансии
+    status     TEXT NOT NULL DEFAULT 'draft', -- draft / approved / sending / sent / error / cancelled
+    test       INTEGER NOT NULL DEFAULT 1,    -- 1 — ушло (уйдёт) владельцу в «Избранное», а не работодателю
+    score      INTEGER,
+    note       TEXT NOT NULL DEFAULT '',      -- почему не отправлен; 'unsure' — непонятно, ушёл ли
+    send_at    INTEGER NOT NULL DEFAULT 0,    -- не раньше этого времени (автомат ждёт 30 минут)
+    peer_id    INTEGER NOT NULL DEFAULT 0,    -- кому ушло: человек мог сменить @имя
+    random_id  INTEGER NOT NULL DEFAULT 0,    -- номер сообщения для Telegram: с тем же номером дважды не примет
+    tries      INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    sent_at    INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS outreach_status ON outreach(user_id, status);
+-- на одну вакансию — не больше одного незаконченного отклика
+CREATE UNIQUE INDEX IF NOT EXISTS outreach_active ON outreach(user_id, text_hash)
+    WHERE status IN ('draft', 'approved', 'sending');
 """
 
 # Колонки, которых не было в первой версии: добавляются в старую базу автоматически
@@ -285,6 +314,41 @@ class StoredMessage:
     url: str | None = None     # только у вакансий с сайтов
 
 
+@dataclass
+class Application:
+    """Отклик от имени владельца: от черновика до отправки."""
+    id: int
+    user_id: int
+    chat_id: int
+    message_id: int
+    text_hash: str
+    title: str
+    kind: str
+    contact: str
+    text: str
+    lang: str
+    mode: str
+    status: str
+    test: bool
+    score: int | None
+    note: str
+    send_at: int
+    peer_id: int
+    random_id: int
+    tries: int
+    created_at: int
+    updated_at: int
+    sent_at: int
+
+
+APPLICATION_FIELDS = tuple(f.name for f in fields(Application))
+APPLICATION_STATUSES = ("draft", "approved", "sending", "sent", "error", "cancelled")
+
+
+def _application(r) -> Application:
+    return Application(**{f: bool(r[f]) if f == "test" else r[f] for f in APPLICATION_FIELDS})
+
+
 def _msg(r) -> StoredMessage:
     return StoredMessage(r["chat_id"], r["message_id"], r["date"], r["text"], r["text_hash"],
                          r["url"] if "url" in r.keys() else None)
@@ -304,8 +368,9 @@ class Database:
         self.conn.row_factory = aiosqlite.Row
         await self.conn.execute("PRAGMA foreign_keys = ON")
         await self.conn.execute("PRAGMA journal_mode = WAL")
+        before = {r["name"] for r in await self._all("SELECT name FROM sqlite_master WHERE type = 'table'")}
         await self.conn.executescript(SCHEMA)
-        await self._migrate()
+        await self._migrate(new_tables="users" in before and "outreach" not in before)
         await self.conn.commit()
 
     async def _backup_before_upgrade(self) -> None:
@@ -320,10 +385,10 @@ class Database:
             dest.chmod(0o600)                  # в базе личные данные — другим пользователям сервера не видно
         log.info("База обновляется до новой версии, копия прежней — %s", dest.name)
 
-    async def _migrate(self) -> None:
+    async def _migrate(self, new_tables: bool = False) -> None:
         added = set()
         have_users = {r["name"] for r in await self._all("PRAGMA table_info(users)")}
-        if not set(MIGRATIONS["users"]) <= have_users:
+        if new_tables or not set(MIGRATIONS["users"]) <= have_users:
             try:
                 await self._backup_before_upgrade()
             except Exception:                        # нет места на диске и т.п. — обновлению это не мешает
@@ -446,7 +511,7 @@ class Database:
 
     async def delete_user(self, user_id: int) -> bool:
         cur = await self._exec("DELETE FROM users WHERE id = ?", (user_id,))
-        for table in ("sent", "ai_scores", "dislikes", "saved", "applied", "pending"):
+        for table in ("sent", "ai_scores", "dislikes", "saved", "applied", "pending", "outreach"):
             await self._exec(f"DELETE FROM {table} WHERE user_id = ?", (user_id,))
         return cur.rowcount > 0
 
@@ -720,6 +785,13 @@ class Database:
                          (user_id, chat_id, message_id, t, t + FOLLOWUP_DAYS * 86400, t))
         return True
 
+    async def mark_applied(self, user_id: int, chat_id: int, message_id: int) -> None:
+        """Отметка «Откликнулся», если её ещё нет (в отличие от toggle_applied, не снимает)."""
+        t = now()
+        await self._exec("INSERT OR IGNORE INTO applied(user_id, chat_id, message_id, applied_at, stage, remind_at, "
+                         "updated_at) VALUES (?, ?, ?, ?, '', ?, ?)",
+                         (user_id, chat_id, message_id, t, t + FOLLOWUP_DAYS * 86400, t))
+
     async def is_applied(self, user_id: int, chat_id: int, message_id: int) -> bool:
         return bool(await self._one("SELECT 1 FROM applied WHERE user_id = ? AND chat_id = ? AND message_id = ?",
                                     (user_id, chat_id, message_id)))
@@ -756,6 +828,73 @@ class Database:
         out = {r["stage"] or "waiting": r["n"] for r in rows}
         out["total"] = sum(r["n"] for r in rows)
         return out
+
+    # ---------- отклики от имени владельца (очередь) ----------
+    async def add_application(self, m: StoredMessage, user_id: int, **values) -> Application | None:
+        """Новый отклик. None — на эту вакансию уже есть незаконченный."""
+        assert set(values) <= set(APPLICATION_FIELDS), values
+        t = now()
+        row = {"user_id": user_id, "chat_id": m.chat_id, "message_id": m.message_id, "text_hash": m.text_hash,
+               "created_at": t, "updated_at": t} | values
+        cur = await self._exec(f"INSERT OR IGNORE INTO outreach({', '.join(row)}) "
+                               f"VALUES ({', '.join('?' * len(row))})", tuple(row.values()))
+        return await self.get_application(cur.lastrowid) if cur.rowcount == 1 else None
+
+    async def get_application(self, app_id: int) -> Application | None:
+        r = await self._one("SELECT * FROM outreach WHERE id = ?", (app_id,))
+        return _application(r) if r else None
+
+    async def applications(self, user_id: int, *statuses: str) -> list[Application]:
+        """Отклики в этих статусах, старые — первыми."""
+        assert statuses and set(statuses) <= set(APPLICATION_STATUSES), statuses
+        rows = await self._all(f"SELECT * FROM outreach WHERE user_id = ? AND status IN "
+                               f"({', '.join('?' * len(statuses))}) ORDER BY id", (user_id, *statuses))
+        return [_application(r) for r in rows]
+
+    async def move_application(self, app_id: int, expected: str | tuple[str, ...], **values) -> bool:
+        """Меняет отклик, только если он сейчас в ожидаемом статусе. False — его уже изменил кто-то другой:
+        так «Отмена» и отправка не могут сработать обе."""
+        expected = (expected,) if isinstance(expected, str) else expected
+        assert values and set(values) <= set(APPLICATION_FIELDS), values
+        assert values.get("status", "draft") in APPLICATION_STATUSES, values
+        values = values | {"updated_at": now()}
+        cur = await self._exec(
+            f"UPDATE outreach SET {', '.join(f'{k} = ?' for k in values)} WHERE id = ? AND status IN "
+            f"({', '.join('?' * len(expected))})", (*values.values(), app_id, *expected))
+        return cur.rowcount == 1
+
+    async def next_application(self, user_id: int, at: int, auto: bool = True) -> Application | None:
+        """Следующий одобренный отклик, которому пора уходить. auto=False — кроме отобранных автоматом."""
+        r = await self._one("SELECT * FROM outreach WHERE user_id = ? AND status = 'approved' AND send_at <= ? "
+                            "AND (? OR mode != 'auto') ORDER BY send_at, id LIMIT 1", (user_id, at, int(auto)))
+        return _application(r) if r else None
+
+    async def count_attempts(self, user_id: int, since: int, test: bool, mode: str = "") -> int:
+        """Сколько откликов ушло (или, возможно, ушло) с момента since. Настоящие считаются всегда,
+        тестовые — только в тестовом режиме."""
+        return (await self._one(
+            "SELECT COUNT(*) AS n FROM outreach WHERE user_id = ? AND status IN ('sent', 'sending') AND sent_at >= ? "
+            "AND test <= ? AND (? = '' OR mode = ?)", (user_id, since, int(test), mode, mode)))["n"]
+
+    async def was_contacted(self, user_id: int, contact: str, peer_id: int, since: int, test: bool) -> bool:
+        """Писали ли этому человеку с момента since: по @имени или по его ID."""
+        return bool(await self._one(
+            "SELECT 1 FROM outreach WHERE user_id = ? AND status IN ('sent', 'sending') AND sent_at >= ? AND test <= ? "
+            "AND kind = 'telegram' AND (contact = ? OR (? != 0 AND peer_id = ?)) LIMIT 1",
+            (user_id, since, int(test), contact.lower(), peer_id, peer_id)))
+
+    async def applied_messages(self, user_id: int, since: int = 0) -> list[StoredMessage]:
+        """Вакансии с отметкой «Откликнулся» с момента since."""
+        return [_msg(r) for r in await self._all(
+            "SELECT m.* FROM applied a JOIN messages m ON m.chat_id = a.chat_id AND m.message_id = a.message_id "
+            "WHERE a.user_id = ? AND a.applied_at >= ?", (user_id, since))]
+
+    async def decided_vacancies(self, user_id: int, test: bool) -> set:
+        """Вакансии, которые снова предлагать не нужно: отклик готов, ушёл, не вышел или его убрали.
+        То, что ушло в тестовом режиме, для настоящей отправки не считается."""
+        rows = await self._all("SELECT chat_id, message_id, text_hash FROM outreach WHERE user_id = ? "
+                               "AND (test <= ? OR status != 'sent')", (user_id, int(test)))
+        return {r["text_hash"] for r in rows} | {(r["chat_id"], r["message_id"]) for r in rows}
 
     # ---------- тихие часы ----------
     async def add_pending(self, user_id: int, chat_id: int, message_id: int) -> None:
@@ -900,4 +1039,7 @@ class Database:
         await self._exec("DELETE FROM uptime WHERE last_seen < ?", (cutoff,))
         await self._exec("DELETE FROM invites WHERE used_by IS NOT NULL AND used_at < ?", (cutoff,))
         await self._exec("DELETE FROM candidates WHERE status = 'new' AND last_seen < ?", (now() - 90 * 86400,))
+        # отправленные отклики храним год (нужны, чтобы не писать одному человеку дважды), неясные — пока не решены
+        await self._exec("DELETE FROM outreach WHERE status IN ('draft', 'error', 'cancelled') AND updated_at < ?", (cutoff,))
+        await self._exec("DELETE FROM outreach WHERE status = 'sent' AND sent_at < ?", (now() - 365 * 86400,))
         return cur.rowcount

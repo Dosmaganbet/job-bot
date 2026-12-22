@@ -11,6 +11,7 @@ import re
 from datetime import datetime
 from html.parser import HTMLParser
 from itertools import count
+from pathlib import Path
 from urllib.parse import urlsplit
 
 from aiogram import Bot
@@ -36,6 +37,7 @@ from aiogram.types import (
     BotShortDescription,
     CallbackQuery,
     Chat,
+    Document,
     File,
     InlineKeyboardMarkup,
     Message,
@@ -51,7 +53,12 @@ from aiogram.types import (
 from jobbot.app import build_dispatcher
 from jobbot.bot import feed as feed_module
 from jobbot.config import Settings
+from jobbot.cv import CvStore
+from jobbot.messenger import Messenger
+from jobbot.outreach import Outreach
 from jobbot.reader import ChatInfo, ReaderError
+
+from .fake_account import FakeAccount
 
 ADMIN = 1
 FRIEND = 2
@@ -139,6 +146,7 @@ class FakeTelegram(BaseSession):
         self.keyboards: dict[int, ReplyKeyboardMarkup] = {}     # кнопки внизу экрана
         self.toasts: list[str] = []
         self.description = ""
+        self.file = b"OggS voice"        # что «скачает» бот, когда человек прислал файл
 
     def _store(self, chat_id: int, text: str | None, markup, **kw) -> Message:
         if isinstance(markup, ReplyKeyboardMarkup):
@@ -203,7 +211,7 @@ class FakeTelegram(BaseSession):
         pass
 
     async def stream_content(self, *a, **kw):
-        yield b"OggS voice"
+        yield self.file
 
 
 class FakeReader:
@@ -212,6 +220,8 @@ class FakeReader:
 
     def __init__(self):
         self.synced = 0
+        self.client = FakeAccount()
+        self.me = self.client.me
 
     async def reload_sources(self):
         pass
@@ -246,7 +256,10 @@ class Harness:
         self.reader = FakeReader()
         feed_module._ai_used.clear()
         self.settings = Settings(bot_token="42:TEST", api_id=1, api_hash="h", admin_id=ADMIN, **settings_kw)
-        self.dp = build_dispatcher(db=db, settings=self.settings, service=service, reader=self.reader, sender=sender)
+        self.account = self.reader.client
+        self.outreach = Outreach(service, Messenger(self.reader), CvStore(Path(db.path).parent / "cv"))
+        self.dp = build_dispatcher(db=db, settings=self.settings, service=service, reader=self.reader, sender=sender,
+                                   outreach=self.outreach)
         self.dp.errors.handlers.clear()          # в тестах ошибка должна быть видна, а не «что-то пошло не так»
 
     @staticmethod
@@ -268,6 +281,12 @@ class Harness:
     async def voice(self, uid, seconds=5) -> list[str]:
         v = Voice(file_id="v", file_unique_id="v", duration=seconds)
         return await self._feed(message=self._incoming(uid, voice=v))
+
+    async def document(self, uid, data: bytes, name="cv.pdf", mime="application/pdf", size=None) -> list[str]:
+        """Прислать файл."""
+        self.session.file = data
+        doc = Document(file_id="d", file_unique_id="d", file_name=name, mime_type=mime, file_size=size or len(data))
+        return await self._feed(message=self._incoming(uid, document=doc))
 
     async def sticker_like(self, uid) -> list[str]:
         photo = [PhotoSize(file_id="x", file_unique_id="x", width=1, height=1)]

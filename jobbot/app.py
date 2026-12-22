@@ -30,12 +30,17 @@ from aiogram.types import (
 
 from .ai import SmartAI, build_llm
 from .bot import admin, feed, newyear, pay, search, user
+from .bot import keyboards as kb
+from .bot import outreach as outreach_screens
 from .bot.common import ASSETS, NEWYEAR, WELCOME, UserMiddleware
 from .bot.keyboards import link_button, main_menu, menu_version, without_links
 from .config import Settings
+from .cv import CvStore
 from .db import Database, now
 from .feeds import feeds_loop, seed_feeds
 from .maintenance import Liveness, backup_loop, healthcheck_loop
+from .messenger import Messenger
+from .outreach import Outreach, outreach_loop
 from .reader import Reader, UnavailableReader
 from .sender import Outgoing, Sender
 from .service import DELIVERY_HOURS, VacancyService
@@ -53,10 +58,10 @@ def build_dispatcher(**deps) -> Dispatcher:
     dp.message.outer_middleware(UserMiddleware())
     dp.callback_query.outer_middleware(UserMiddleware())
     dp.errors.register(on_error)
-    # Порядок важен: админ, оплата, вход по коду, «доступ закончился», потом экраны; user — последний,
+    # Порядок важен: админ, отклики владельца, оплата, вход по коду, «доступ закончился», потом экраны; user — последний,
     # в нём обработчик «любой текст — это описание поиска»
-    routers = (admin.router, pay.router, user.gate, pay.expired, newyear.router, search.router, feed.router,
-               user.router)
+    routers = (admin.router, outreach_screens.router, pay.router, user.gate, pay.expired, newyear.router,
+               search.router, feed.router, user.router)
     for r in routers:
         r._parent_router = None  # позволяет собрать диспетчер повторно (нужно для автотестов)
     dp.include_routers(*routers)
@@ -200,6 +205,21 @@ async def announce_whats_new(db: Database, service: VacancyService) -> None:
                                     photo=FSInputFile(ASSETS / (NEWYEAR if theme.ny else WELCOME))))
 
 
+OUTREACH_NEWS_KEY = "whats_new_outreach"
+
+
+async def announce_outreach(db: Database, service: VacancyService) -> None:
+    """Один раз рассказывает владельцу про отклики от его имени (остальным они недоступны)."""
+    if not service.admin_id or await db.kv_get(OUTREACH_NEWS_KEY):
+        return
+    await db.kv_set(OUTREACH_NEWS_KEY, "1")
+    service.sender.put(Outgoing(service.admin_id, (
+        "🚀 <b>Новое: отклики от вашего имени</b>\n\nНахожу подходящие вакансии, пишу отклик, прикладываю ваше резюме и "
+        "отправляю работодателю в Telegram. Видите это только вы.\n\n🧪 Сейчас включён тестовый режим: отклики приходят вам в "
+        "«Избранное». Начните с загрузки резюме."),
+        markup=kb.markup([[kb.btn("📎 Загрузить резюме", "n:cv:home", kb.BLUE)], [kb.btn("🚀 Отклики", "n:otk:home")]])))
+
+
 async def morning_loop(db: Database, service: VacancyService, settings: Settings) -> None:
     while True:
         try:
@@ -277,7 +297,9 @@ async def run(settings: Settings) -> None:
         reader = UnavailableReader(status)
         service.notify_admin("Файл сессии читателя повреждён, вакансии из групп не читаются. "
                              "Войдите заново: login.bat (на сервере: sudo docker compose run --rm bot python login.py)")
-    dp = build_dispatcher(db=db, settings=settings, service=service, reader=reader, sender=sender)
+    outreach = Outreach(service, Messenger(reader), CvStore(settings.data_dir / "cv"))
+    await outreach.load()
+    dp = build_dispatcher(db=db, settings=settings, service=service, reader=reader, sender=sender, outreach=outreach)
 
     delay = 5
     while True:
@@ -310,12 +332,14 @@ async def run(settings: Settings) -> None:
         asyncio.create_task(admin.auto_groups_loop(db, reader), name="auto-groups"),
         asyncio.create_task(morning_loop(db, service, settings), name="morning"),
         asyncio.create_task(feeds_loop(db, service, settings), name="feeds"),
+        asyncio.create_task(outreach_loop(outreach), name="outreach"),
     ]
     with contextlib.suppress(Exception):
         await seed_feeds(db)
     sender.put(Outgoing(settings.admin_id, "✅ Бот запущен"))
     try:
         await announce_whats_new(db, service)
+        await announce_outreach(db, service)
     except Exception:
         log.exception("Не удалось разослать «Что нового»")
     try:
