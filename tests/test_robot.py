@@ -111,3 +111,45 @@ async def test_admin_presses_everything(db, ai_service, sender, seed):
     await db.add_payment("c1", FRIEND, 100, 30)
     pressed = await crawl(h, ADMIN, STARTS["admin"], 400, seed)
     assert len([p for p in pressed if p.startswith(("adm", "mg", "fd", "cand", "srcdel", "udel"))]) > 25, sorted(pressed)
+
+
+ADMIN_BUTTONS = ("adm:home", "adm:src:0", "adm:invite", "adm:inv:30", "adm:u:0", f"adm:uc:{ADMIN}:0", f"adm:ud:{FRIEND}:0:3650",
+                 f"udel:{ADMIN}", f"udelok:{ADMIN}", "adm:cast", "adm:castok", "adm:rent", "adm:tr:14", "adm:pr:1",
+                 "adm:prown", "adm:ny:off", "adm:backup", "srcdel:1", "adm:mygroups:0")
+ADMIN_COMMANDS = ("/admin", "/invite 30", "/users", f"/deluser {ADMIN}", "/groups", "/addgroup @x", "/stats", "/backup",
+                  "/feeds", "/suggest", "/mygroups")
+
+
+@pytest.mark.parametrize("who", ["user", "expired", "stranger"])
+async def test_no_way_into_admin_panel(db, ai_service, sender, outbox, who):
+    h = Harness(db, ai_service, sender)
+    await db.add_user(ADMIN, "Админ")
+    if who != "stranger":
+        await world(h, FRIEND)
+        await db.update_user(FRIEND, access_until=now() - 5 if who == "expired" else now() + 86400)
+    before = await db.get_user(FRIEND)
+    price, theme = ai_service.stars_price, ai_service.theme_default
+    texts = []
+    for data in ADMIN_BUTTONS:
+        texts += await h.press(FRIEND, data) or []
+    for command in ADMIN_COMMANDS:
+        texts += await h.say(FRIEND, command) or []
+    await sender.join()
+    assert not any(w in t for t in texts for w in ("Управление ботом", "Аренда", "?start=", "Рассылка", "Статистика"))
+    assert await db.get_user(ADMIN) and (ai_service.stars_price, ai_service.theme_default) == (price, theme)
+    after = await db.get_user(FRIEND)
+    assert (after and after.access_until) == (before and before.access_until)
+    assert len(await db.list_sources()) == (0 if who == "stranger" else 2)
+
+
+async def test_expired_user_sees_no_vacancies(db, ai_service, sender):
+    h = Harness(db, ai_service, sender)
+    await world(h, FRIEND)
+    await db.update_user(FRIEND, access_until=now() - 5)
+    texts = []
+    for data in ("b:l:new:0", "b:l:top:0", "b:o:top:0", "n:b:o:pack:0", f"v:d:{GROUP}:1", f"v:p:{GROUP}:1", "ny:gift", "ny:v:1"):
+        texts += await h.press(FRIEND, data) or []
+    for text in ("/jobs", "/search", "ищу работу SOC в Астане", "🔎 Вакансии"):
+        texts += await h.say(FRIEND, text) or []
+    assert texts and not any("SOC аналитик" in t for t in texts)
+    assert all("Доступ закончился" in t for t in texts), texts
