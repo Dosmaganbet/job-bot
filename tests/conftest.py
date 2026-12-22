@@ -65,7 +65,7 @@ class FakeAI:
         self.down = False
         self.scores = {}          # uid -> оценка
         self.heard = "Ищу стажировку SOC в Астане"
-        self.llm = type("L", (), {"has_vision": lambda self: True})()
+        self.llm = type("L", (), {"has_vision": lambda self: True, "vision_ready": lambda self: True})()
 
     def available(self):
         return not self.down

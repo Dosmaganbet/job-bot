@@ -1,6 +1,7 @@
 """База данных SQLite: пользователи, фильтры, группы-источники, сообщения, отправленное."""
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import logging
@@ -315,6 +316,8 @@ class Database:
         dest.unlink(missing_ok=True)
         await self.conn.commit()
         await self.conn.execute("VACUUM INTO ?", (str(dest),))
+        with contextlib.suppress(OSError):
+            dest.chmod(0o600)                  # в базе личные данные — другим пользователям сервера не видно
         log.info("База обновляется до новой версии, копия прежней — %s", dest.name)
 
     async def _migrate(self) -> None:

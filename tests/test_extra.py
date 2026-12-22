@@ -106,6 +106,7 @@ async def test_image_vacancy_is_read(db, ai_service, outbox):
     await setup(db)
     reader = Reader.__new__(Reader)       # без подключения к Telegram
     reader.db, reader.service, reader.client = db, ai_service, FakeClient()
+    reader._no_text, reader._postponed = {}, {}
     msg = SimpleNamespace(chat_id=GROUP, id=9, date=datetime.now(timezone.utc), message="Вакансия 👇",
                           photo=object())
     inc = await reader._incoming(msg)

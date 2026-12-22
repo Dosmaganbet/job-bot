@@ -60,6 +60,8 @@ class Provider:
     daily_limit: int = 900
     model: str = ""
     bad_models: set[str] = field(default_factory=set)
+    listed: list[str] = field(default_factory=list)            # какие модели сервис сейчас отдаёт
+    tired: dict[str, float] = field(default_factory=dict)      # модель → до какого времени исчерпан её лимит
     blocked_until: float = 0.0
     used_today: int = 0
     day: str = ""
@@ -76,6 +78,20 @@ class Provider:
         today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
         if today != self.day:
             self.day, self.used_today = today, 0
+
+    def spare_model(self) -> str:
+        """Лучшая модель, у которой ещё есть лимит: у каждой он свой. Пусто — запасных нет."""
+        t = time.time()
+        return next((m for m in self.preferred if m in self.listed and m not in self.bad_models
+                     and self.tired.get(m, 0) <= t), "")
+
+    def wake(self) -> None:
+        """Лимит лучшей модели мог восстановиться — возвращаемся к ней."""
+        back = [m for m, until in self.tired.items() if until <= time.time()]
+        for m in back:
+            del self.tired[m]
+        if back and not self.fixed_model:
+            self.model = self.spare_model() or self.model
 
     def block(self, seconds: float, why: str) -> None:
         self.blocked_until = max(self.blocked_until, time.time() + seconds)
@@ -158,7 +174,8 @@ class LLM:
                                                    {"Authorization": f"Bearer {p.api_key}"}, None)
             if status == 200:
                 data = json.loads(body).get("data", [])
-                p.model = pick_model([m.get("id", "") for m in data], p.preferred, p.bad_models, p.name)
+                p.listed = [str(m.get("id", "")).removeprefix("models/") for m in data]
+                p.model = pick_model(p.listed, p.preferred, p.bad_models, p.name)
             elif status in (401, 403):
                 raise _AuthError(status)
         except _AuthError:
@@ -201,6 +218,10 @@ class LLM:
                     log.warning("AI %s: голос не распознан (%s)", p.name, type(e).__name__)
         raise AIUnavailable("распознавание речи сейчас недоступно")
 
+    def vision_ready(self) -> bool:
+        """Можно ли прочитать картинку прямо сейчас (сервис не на паузе)."""
+        return any(p.name in VISION_PROVIDERS and p.ready() for p in self.providers)
+
     async def complete(self, system: str, user: str, max_tokens: int = 1200, json_mode: bool = True,
                        images: list[bytes] | None = None) -> str:
         if not self.providers:
@@ -226,7 +247,7 @@ class LLM:
     async def _try(self, p: Provider, messages, max_tokens, json_mode) -> str | None:
         simple = False
         boosted = False
-        for attempt in range(4):
+        for attempt in range(6):
             async with p.lock:   # очередь: запросы к одному сервису не чаще min_interval
                 wait = p.next_at - time.monotonic()
                 if wait > 0:
@@ -235,7 +256,9 @@ class LLM:
             if not p.ready():
                 return None
             try:
+                p.wake()
                 await self._ensure_model(p)
+                asked = p.model
                 p.used_today += 1
                 status, body, headers = await self.transport(
                     "POST", f"{p.base_url}/chat/completions",
@@ -269,6 +292,16 @@ class LLM:
             low = body.lower()
             if status == 429:
                 wait = _retry_after(headers, low)
+                if (wait >= 3600 or _daily(low)) and not p.fixed_model:
+                    p.tired[asked] = time.time() + wait       # на сегодня хватит этой модели, но не всего сервиса
+                    if p.model != asked and p.model:
+                        continue                              # соседний запрос уже перешёл на другую
+                    spare = p.spare_model()
+                    if spare:
+                        log.info("AI %s: у модели %s кончился лимит на день, перехожу на %s", p.name, asked, spare)
+                        p.model = spare
+                        continue
+                    wait = max(60.0, min(p.tired.values()) - time.time())
                 p.block(wait, "лимит запросов")
                 log.warning("AI %s: лимит запросов, пауза %s с", p.name, int(wait))
                 return None
@@ -306,6 +339,10 @@ class _AuthError(Exception):
         self.status = status
 
 
+def _daily(body_low: str) -> bool:
+    return "per day" in body_low or "daily" in body_low or "rpd" in body_low or "perday" in body_low
+
+
 def _retry_after(headers: dict, body_low: str) -> float:
     for k, v in headers.items():
         if k.lower() == "retry-after":
@@ -313,7 +350,7 @@ def _retry_after(headers: dict, body_low: str) -> float:
                 return min(3600.0, max(5.0, float(v)))
             except ValueError:
                 pass
-    if "per day" in body_low or "daily" in body_low or "rpd" in body_low or "perday" in body_low:
+    if _daily(body_low):
         return 3600.0
     return 60.0
 

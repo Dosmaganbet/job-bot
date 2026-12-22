@@ -143,3 +143,54 @@ async def test_cut_off_answer_retried_with_more_room():
     assert await llm.complete("s", "u", max_tokens=100) == '{"a": 1}'
     sent = [c[2]["max_tokens"] for c in http.calls if c[1] == "chat"]
     assert sent == [100, 200]
+
+
+# ---------- у каждой модели свой дневной лимит ----------
+DAILY = (429, '{"error": {"message": "Quota exceeded", "quotaId": "GenerateRequestsPerDayPerProjectPerModel-FreeTier"}}', {})
+
+
+def gemini():
+    return Provider("gemini", "https://generativelanguage.googleapis.com/v1beta/openai", "k",
+                    ["gemini-3.8-flash", "gemini-3.6-flash-lite", "gemini-3.6-flash"])
+
+
+async def test_daily_limit_moves_to_next_model():
+    http = FakeHTTP({("gemini", "models"): [models("models/gemini-3.8-flash", "models/gemini-3.6-flash-lite")],
+                     ("gemini", "chat"): [DAILY, chat("привет")]})
+    llm = LLM([gemini()], transport=http)
+    assert await llm.complete("s", "u", json_mode=False, images=[b"x"]) == "привет"
+    p = llm.providers[0]
+    assert p.model == "gemini-3.6-flash-lite" and p.ready() and llm.vision_ready()
+    assert [c[2]["model"] for c in http.calls if c[1] == "chat"] == ["gemini-3.8-flash", "gemini-3.6-flash-lite"]
+    p.tired["gemini-3.8-flash"] = 0                # прошло время — снова лучшая модель
+    await llm.complete("s", "u", json_mode=False)
+    assert p.model == "gemini-3.8-flash"
+
+
+async def test_pause_only_when_every_model_is_used_up():
+    http = FakeHTTP({("gemini", "models"): [models("gemini-3.8-flash", "gemini-3.6-flash-lite", "gemini-pro")],
+                     ("gemini", "chat"): [DAILY]})
+    llm = LLM([gemini()], transport=http)
+    with pytest.raises(AIUnavailable):
+        await llm.complete("s", "u")
+    p = llm.providers[0]
+    assert not p.ready() and not llm.vision_ready()
+    assert set(p.tired) == {"gemini-3.8-flash", "gemini-3.6-flash-lite"}      # незнакомые модели не трогаем
+    assert len([c for c in http.calls if c[1] == "chat"]) == 2
+
+
+async def test_minute_limit_and_fixed_model_just_wait():
+    listed = [models("gemini-3.8-flash", "gemini-3.6-flash-lite")]
+    http = FakeHTTP({("gemini", "models"): listed, ("gemini", "chat"): [(429, "per minute", {"retry-after": "20"})]})
+    llm = LLM([gemini()], transport=http)
+    with pytest.raises(AIUnavailable):
+        await llm.complete("s", "u")
+    assert not llm.providers[0].tired and not llm.providers[0].ready()
+
+    p = gemini()
+    p.fixed_model = "gemini-3.8-flash"             # модель выбрал владелец — сами не меняем
+    http = FakeHTTP({("gemini", "models"): listed, ("gemini", "chat"): [DAILY]})
+    llm = LLM([p], transport=http)
+    with pytest.raises(AIUnavailable):
+        await llm.complete("s", "u")
+    assert p.model == "gemini-3.8-flash" and not p.ready()
