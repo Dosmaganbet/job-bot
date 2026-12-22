@@ -38,6 +38,9 @@ from .service import Incoming, VacancyService
 
 OCR_MAX_CAPTION = 200          # картинки с длинной подписью не распознаём — текст уже есть
 OCR_MAX_BYTES = 5 * 1024 * 1024
+OCR_REMEMBER = 3000            # сколько картинок без текста помнить, чтобы не распознавать их снова
+OCR_POSTPONED = 300            # сколько картинок держать до восстановления лимита Gemini
+OCR_RETRY_PER_SYNC = 10        # сколько отложенных картинок читать за одну проверку групп
 log = logging.getLogger(__name__)
 
 SYNC_INTERVAL = 300        # раз в 5 минут проверяем, не пропущено ли что-то (страховка)
@@ -132,6 +135,8 @@ class Reader:
         self.status = "ещё не запущен"
         self._alerts: dict[str, float] = {}
         self._sync_lock = asyncio.Lock()
+        self._no_text: dict[tuple[int, int], bool] = {}       # картинки, на которых нет вакансии
+        self._postponed: dict[tuple[int, int], object] = {}   # картинки, которые пока нечем прочитать
         self.client.add_event_handler(self._on_new, events.NewMessage())
         self.client.add_event_handler(self._on_edit, events.MessageEdited())
 
@@ -150,15 +155,40 @@ class Reader:
     def _to_incoming(self, msg) -> Incoming:
         return Incoming(msg.chat_id, msg.id, int(msg.date.timestamp()), msg.message or "")
 
-    async def _incoming(self, msg) -> Incoming:
+    def _postpone(self, msg) -> None:
+        """Gemini на паузе: прочитаем картинку позже, а не потеряем вакансию."""
+        if not self.service.ai_on or not self.service.ai.llm.has_vision():
+            return
+        self._postponed[(msg.chat_id, msg.id)] = msg
+        while len(self._postponed) > OCR_POSTPONED:
+            del self._postponed[next(iter(self._postponed))]
+
+    async def _read_postponed(self) -> list:
+        """Читает отложенные картинки, когда лимит восстановился. Возвращает новые вакансии."""
+        cutoff = datetime.now(timezone.utc) - timedelta(days=self.settings.lookback_days)
+        out = []
+        for key in list(self._postponed)[:OCR_RETRY_PER_SYNC]:
+            if not self.service.vision_ready():
+                break
+            msg = self._postponed.pop(key)
+            if msg.date < cutoff or msg.chat_id not in self.source_ids:
+                continue
+            m = await self.service.ingest(await self._incoming(msg, again=True))
+            if m:
+                out.append(m)
+        return out
+
+    async def _incoming(self, msg, again: bool = False) -> Incoming:
         """Как _to_incoming, но вакансии-картинки (баннер без текста) прогоняет через распознавание текста."""
         inc = self._to_incoming(msg)
-        if not getattr(msg, "photo", None) or len(inc.text) >= OCR_MAX_CAPTION:
+        key = (inc.chat_id, inc.message_id)
+        if not getattr(msg, "photo", None) or len(inc.text) >= OCR_MAX_CAPTION or key in self._no_text:
             return inc
-        stored = await self.db.get_message(inc.chat_id, inc.message_id)
+        stored = None if again else await self.db.get_message(inc.chat_id, inc.message_id)
         if stored is not None:      # уже распознавали — второй раз не тратим лимит
             return Incoming(inc.chat_id, inc.message_id, inc.date, stored.text)
-        if not self.service.ocr_left():
+        if not self.service.vision_ready():
+            self._postpone(msg)
             return inc
         try:
             data = await self.client.download_media(msg, file=bytes)
@@ -169,6 +199,12 @@ class Reader:
             return inc
         found = (await self.service.read_image(data, inc.text)).strip()
         if len(found) < 20:
+            if not found and not self.service.vision_ready():
+                self._postpone(msg)          # лимит кончился как раз на этой картинке
+            else:
+                self._no_text[key] = True    # просто картинка: больше её не читаем
+                if len(self._no_text) > OCR_REMEMBER:
+                    del self._no_text[next(iter(self._no_text))]
             return inc
         text = f"{inc.text}\n\n🖼 Текст с картинки:\n{found}" if inc.text else f"🖼 Текст с картинки:\n{found}"
         return Incoming(inc.chat_id, inc.message_id, inc.date, text)
@@ -244,7 +280,7 @@ class Reader:
         """Проходит по всем группам-источникам и забирает то, что пропустили."""
         async with self._sync_lock:
             await self.reload_sources()
-            fresh = []
+            fresh = await self._read_postponed()
             for src in await self.db.list_sources():
                 for attempt in range(2):
                     try:
@@ -254,6 +290,7 @@ class Reader:
                             m = await self.service.ingest(await self._incoming(msg))
                             if m:
                                 fresh.append(m)
+                            await self.db.update_source_progress(src.chat_id, msg.id)   # и без текста — прочитано
                         if src.last_error:
                             await self.db.set_source_error(src.chat_id, None)
                         break

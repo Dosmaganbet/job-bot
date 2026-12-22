@@ -835,6 +835,10 @@ class VacancyService:
         await self.db.incr("ocr_done")
         return text
 
+    def vision_ready(self) -> bool:
+        """Можно ли прочитать картинку прямо сейчас: Gemini не на паузе и дневной лимит не вышел."""
+        return self.ai_on and self.ai.llm.vision_ready() and self.ocr_left()
+
     def ocr_left(self) -> bool:
         day = self.local_day()
         if self._ocr_used[0] != day:
