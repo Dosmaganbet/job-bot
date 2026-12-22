@@ -99,19 +99,20 @@ async def test_backlog_header_and_cap(db, service, outbox):
     await service.deliver(msgs, backlog=True)
     await service.sender.join()
     got = outbox.to(USER)
-    assert got[0].text.startswith("🗂 Найдено 5 вакансий")   # max_backlog=5
-    assert len(got) == 6
-    assert "номер 8" in got[-1].text                         # самые свежие
+    assert len(got) == 1 and "нашлось 5 вакансий" in got[0].text   # одним списком, max_backlog=5
+    assert "номер 8" in got[0].text and "номер 3" not in got[0].text   # самые свежие
 
 
 async def test_recent_for_user(db, service, outbox):
     await setup_users(db)
     await service.ingest(Incoming(GROUP_A, 1, now() - 86400, "SOC аналитик"))
     await service.ingest(Incoming(GROUP_A, 2, now() - 10 * 86400, "SOC старая вакансия"))
-    assert await service.recent_for_user(USER) == 1
-    await service.sender.join()
-    assert len(outbox.to(USER)) == 1
-    assert await service.recent_for_user(USER) == 0   # уже присылал
+    user = await db.get_user(USER)
+    assert await service.count_new(user) == 1
+    feed = await service.feed(USER)
+    assert [i.message_id for i in feed.view("new")] == [1]         # старше недели — не показываем
+    await service.mark_seen(USER, feed.items)
+    assert await service.count_new(user) == 0                       # уже видел
 
 
 async def test_failed_send_can_be_retried_later(db, outbox):

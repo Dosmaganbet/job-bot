@@ -13,40 +13,42 @@ import json
 import logging
 import time
 from collections import Counter, defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import date, datetime, timezone
 from html import escape
 
+from . import presets as P
 from .ai import AIUnavailable, Analysis, ProfileCtx, SmartAI
-from .bot.keyboards import followup_kb, vacancy_kb, weekly_kb
+from .bot.keyboards import BLUE, btn, followup_kb, markup, url_btn, vacancy_kb, weekly_kb
 from .db import Database, StoredMessage, User, is_feed, now
-from .filters import UserFilter, match
-from .formatting import message_link, render_vacancy
+from .filters import UserFilter, text_line
+from .formatting import Brief, brief, clean_title, find_contact, first_line, message_link, render_vacancy
+from .presets import geo_ok, place_ids
 from .salary import fmt_kzt, median_kzt, salary_of
 from .sender import Outgoing, Sender
 from .textutil import Fingerprint, dedup_key, fingerprint, near_duplicate, tokenize
+from .theme import AUTO, Theme, day_word, resolve
 
 log = logging.getLogger(__name__)
 
-BACKLOG_HEADER_MIN = 3   # с какого количества писать «Найдено N вакансий за время простоя»
-RECENT_LIMIT = 30        # сколько вакансий максимум показывать по кнопке «Что нашлось»
+PACK_FROM = 4            # с какого количества присылать одним списком, а не отдельными сообщениями
+PACK_LINES = 10          # сколько вакансий перечислить в таком списке
+FEED_DAYS = 7            # за сколько дней показывать «🔎 Вакансии»
+FEED_LIMIT = 100         # ... и сколько максимум
+FEED_FRESH = 3600        # через сколько секунд собирать список заново
 BACKLOG_AI_BUDGET = 80   # сколько AI-запросов можно потратить на подтягивание пропущенного за раз
-RECENT_AI_BUDGET = 10    # ... и на разбор новых вакансий по кнопке «Что нашлось»
 BATCH_SIZE = 10          # сколько вакансий оценивать одним запросом для одного человека
 BATCH_CALLS = 6          # ... и сколько таких запросов максимум за раз
 PROFILES_PER_CALL = 12   # сколько профилей проверять одним запросом к AI
+LINES_CACHE = 12_000     # сколько вакансий держать разобранными на слова (≈ 20 МБ памяти)
 DUP_WINDOW = 7 * 86400   # почти одинаковые вакансии ищем среди сообщений за 7 дней
-
-
-def days_word(n: int) -> str:
-    if n % 10 == 1 and n % 100 != 11:
-        return "день"
-    if 2 <= n % 10 <= 4 and not 12 <= n % 100 <= 14:
-        return "дня"
-    return "дней"
+DELIVERY_HOURS = {"twice": (10, 18), "daily": (9,)}      # когда приходят подборки
+AI_OFF = -1              # «Точность: без AI» в users.min_score
+WARN_DAYS = 2            # за сколько дней предупредить, что доступ заканчивается
 
 
 def funnel_line(f: dict[str, int]) -> str:
-    """«12 откликов → 4 ответили → 2 собеседования → 0 офферов»."""
+    """«12 откл. → 4 ответили → 2 собесед. → 0 офферов»."""
     total = f.get("total", 0)
     answered = f.get("interview", 0) + f.get("offer", 0) + f.get("rejected", 0)
     interviews = f.get("interview", 0) + f.get("offer", 0)
@@ -54,12 +56,42 @@ def funnel_line(f: dict[str, int]) -> str:
             + (f" · без ответа: {f.get('silent', 0)}" if f.get("silent") else ""))
 
 
-def plural(n: int) -> str:
+def plural(n: int, one: str = "вакансия", few: str = "вакансии", many: str = "вакансий") -> str:
     if n % 10 == 1 and n % 100 != 11:
-        return "вакансия"
+        return one
     if 2 <= n % 10 <= 4 and not 12 <= n % 100 <= 14:
-        return "вакансии"
-    return "вакансий"
+        return few
+    return many
+
+
+@dataclass
+class FeedItem:
+    """Строка в списке «🔎 Вакансии»."""
+    chat_id: int
+    message_id: int
+    text_hash: str
+    date: int
+    brief: Brief
+    link: str | None
+    score: int | None = None
+    is_new: bool = True
+    hidden: bool = False
+
+
+@dataclass
+class Feed:
+    """Собранный список человека. Виды: new — новые, top — лучшие, date — по дате,
+    saved — избранное, pack — последняя присланная подборка."""
+    items: list[FeedItem] = field(default_factory=list)
+    at: float = 0.0
+
+    def view(self, mode: str) -> list[FeedItem]:
+        items = [i for i in self.items if not i.hidden]
+        if mode in ("saved", "date", "pack"):
+            return items
+        if mode == "new":
+            items = [i for i in items if i.is_new]
+        return sorted(items, key=lambda i: (i.score if i.score is not None else -1, i.date), reverse=True)
 
 
 @dataclass
@@ -112,7 +144,8 @@ class VacancyService:
     def __init__(self, db: Database, sender: Sender, admin_id: int,
                  lookback_days: int = 3, max_backlog: int = 50,
                  ai: SmartAI | None = None, ai_min_score: int = 5,
-                 tz_offset: int = 5, quiet_start: int = 0, quiet_end: int = 0, clock=None):
+                 tz_offset: int = 5, quiet_start: int = 0, quiet_end: int = 0, clock=None,
+                 theme_default: str = AUTO):
         self.tz_offset = tz_offset
         self.quiet_start = quiet_start
         self.quiet_end = quiet_end
@@ -128,10 +161,39 @@ class VacancyService:
         self.ocr_daily_limit = 300
         self._ocr_used: list = ["", 0]
         self._index_lock = asyncio.Lock()
+        # то, что админ меняет в «🛠 Управление ботом» (хранится в базе, см. load_options)
+        self.theme_default = theme_default
+        self.trial_days = 0            # пробный период для новых (0 — доступ без срока)
+        self.stars_price = 0           # цена 30 дней в звёздах Telegram (0 — оплата выключена)
+        self._feeds: dict[tuple[int, str], Feed] = {}
+        self._feed_locks: dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
+        self._lines: dict[int, tuple[str, set[str]]] = {}    # текст вакансии -> (слова, города)
+        self.admin_username = ""       # чтобы дать людям ссылку на админа
 
     @property
     def ai_on(self) -> bool:
         return bool(self.ai and self.ai.configured)
+
+    async def load_options(self) -> None:
+        self.theme_default = await self.db.kv_get("theme_default", self.theme_default)
+        self.trial_days = int(await self.db.kv_get("trial_days", "0") or 0)
+        self.stars_price = int(await self.db.kv_get("stars_price", "0") or 0)
+        self.admin_username = await self.db.kv_get("admin_username")
+
+    async def set_option(self, name: str, value) -> None:
+        assert name in ("theme_default", "trial_days", "stars_price")
+        setattr(self, name, value)
+        await self.db.kv_set(name, str(value))
+
+    # ---------- оформление и доступ ----------
+    def today(self) -> date:
+        return datetime.fromtimestamp(self.clock() + self.tz_offset * 3600, tz=timezone.utc).date()
+
+    def theme_for(self, user: User | None) -> Theme:
+        return resolve(user.theme if user else "", self.theme_default, self.today())
+
+    def has_access(self, user: User) -> bool:
+        return user.id == self.admin_id or not user.access_until or user.access_until > self.clock()
 
     # ---------- время ----------
     def local_hour(self) -> int:
@@ -140,11 +202,27 @@ class VacancyService:
     def local_day(self) -> str:
         return time.strftime("%Y-%m-%d", time.gmtime(self.clock() + self.tz_offset * 3600))
 
-    def is_quiet_now(self) -> bool:
-        h, a, b = self.local_hour(), self.quiet_start, self.quiet_end
+    def quiet_hours(self, user: User | None = None) -> tuple[int, int]:
+        """Тихие часы человека (свои или общие из .env)."""
+        if user and user.q_from >= 0 and user.q_to >= 0:
+            return user.q_from, user.q_to
+        return self.quiet_start, self.quiet_end
+
+    def is_quiet_now(self, user: User | None = None) -> bool:
+        a, b = self.quiet_hours(user)
+        h = self.local_hour()
         if a == b:
             return False
         return a <= h < b if a < b else (h >= a or h < b)
+
+    def holds(self, user: User | None) -> bool:
+        """Отложить вакансию: у человека ночь или он просил присылать подборками."""
+        return bool(user) and (user.delivery in DELIVERY_HOURS or (user.quiet and self.is_quiet_now(user)))
+
+    def slot(self, user: User) -> str:
+        """Последнее наступившее сегодня время подборки: «2026-12-22:10». Пусто — ещё рано."""
+        passed = [h for h in DELIVERY_HOURS.get(user.delivery, ()) if h <= self.local_hour()]
+        return f"{self.local_day()}:{passed[-1]}" if passed else ""
 
     # ---------- приём сообщений ----------
     async def _ensure_index(self) -> None:
@@ -177,26 +255,74 @@ class VacancyService:
             self.dups.add(inc.chat_id, inc.message_id, canon, fp, inc.date)
         return None if state == "same" else m
 
-    # ---------- подбор по словам ----------
+    # ---------- подбор по словам и городу ----------
+    def _line(self, m: StoredMessage) -> tuple[str, set[str]]:
+        """Слова вакансии одной строкой и упомянутые города. Считается один раз на вакансию."""
+        key = hash((m.chat_id, m.text))
+        got = self._lines.get(key)
+        if got is None:
+            line = text_line(tokenize(m.text))
+            if len(self._lines) >= LINES_CACHE:
+                del self._lines[next(iter(self._lines))]
+            got = self._lines[key] = (line, {P.REMOTE} if is_feed(m.chat_id) else place_ids(line))
+        return got
+
+    def fits(self, m: StoredMessage, flt: UserFilter) -> bool:
+        line, found = self._line(m)
+        return flt.quick(line) and geo_ok(found, flt.cities)
+
     async def find_matches(self, msgs: list[StoredMessage],
                            filters: dict[int, UserFilter] | None = None) -> dict[int, list[StoredMessage]]:
         """Для каждого пользователя — подходящие ему и ещё не отправленные вакансии (без повторов)."""
         if filters is None:
             filters = await self.db.active_filters()
         result: dict[int, list[StoredMessage]] = defaultdict(list)
-        tokens_cache = {id(m): tokenize(m.text) for m in msgs}
         for uid, flt in filters.items():
             seen_hashes = set()
             for m in msgs:
-                if m.text_hash in seen_hashes:
-                    continue
-                if not match(m.text, flt, tokens_cache[id(m)]).matched:
+                if m.text_hash in seen_hashes or not self.fits(m, flt):
                     continue
                 if await self.db.was_sent(uid, m):
                     continue
                 seen_hashes.add(m.text_hash)
                 result[uid].append(m)
         return dict(result)
+
+    async def matching(self, flt: UserFilter, days: int = FEED_DAYS, limit: int = 0,
+                       skip: set[str] = frozenset()) -> list[StoredMessage]:
+        """Подходящие по словам и городу вакансии за последние дни, сначала свежие, без повторов."""
+        if flt.is_empty():
+            return []
+        out, seen = [], set(skip)
+        for i, m in enumerate(reversed(await self.db.recent_messages(now() - days * 86400))):
+            if i % 100 == 99:
+                await asyncio.sleep(0)          # не задерживаем остальных, пока перебираем тысячи вакансий
+            if m.text_hash not in seen and self.fits(m, flt):
+                seen.add(m.text_hash)
+                out.append(m)
+                if limit and len(out) >= limit:
+                    break
+        return out
+
+    # ---------- описание поиска для AI ----------
+    async def refresh_profile(self, uid: int) -> None:
+        """Собирает описание для AI: слова самого человека + то, что он выбрал кнопками.
+        Меняется — старые оценки сбрасываются, поэтому пишем только если текст стал другим."""
+        self.forget_feed(uid)
+        user = await self.db.get_user(uid)
+        if user is None:
+            return
+        flt = await self.db.get_filter(uid)
+        if not self.ai_on or user.min_score == AI_OFF or flt.is_empty():
+            text = ""
+        elif user.wish and not user.tuned:
+            text = user.wish
+        else:
+            text = P.describe(flt, user.level)
+            if user.wish:
+                text = f"{user.wish}\nУточнение (важнее, если отличается): {text}"
+        if text != user.profile:
+            await self.db.set_profile(uid, text)
 
     # ---------- AI ----------
     async def ai_info(self, m: StoredMessage, profiled: dict[int, User], allow_call: bool = True) -> Analysis | None:
@@ -237,7 +363,11 @@ class VacancyService:
         if not info.is_vacancy:
             return False
         sc = info.scores.get(user.id)
-        return sc is None or sc[0] >= self.ai_min_score
+        return sc is None or sc[0] >= self.min_score(user)
+
+    def min_score(self, user: User) -> int:
+        """С какой оценки присылать: своя «🎚 Точность» или общая AI_MIN_SCORE."""
+        return user.min_score if user.min_score > 0 else self.ai_min_score
 
     async def _ai_for(self, matches: dict[int, list[StoredMessage]], users: dict[int, User],
                       budget: int | None) -> dict[str, Analysis | None]:
@@ -288,27 +418,78 @@ class VacancyService:
                 await self.db.put_score(user.id, chunk[i - 1].text_hash, user.profile_ver, sc, why)
 
     # ---------- отправка ----------
-    async def _enqueue(self, uid: int, m: StoredMessage, flt: UserFilter, info: Analysis | None = None,
-                       quiet: bool = False) -> bool:
-        if not await self.db.reserve_sent(uid, m):
+    async def _enqueue(self, user: User, m: StoredMessage, info: Analysis | None = None, hold: bool = False) -> bool:
+        if not await self.db.reserve_sent(user.id, m):
             return False
-        if quiet:   # тихие часы: отложим до утра
-            await self.db.add_pending(uid, m.chat_id, m.message_id)
+        if hold:   # ночь или подборки по расписанию: отложим
+            await self.db.add_pending(user.id, m.chat_id, m.message_id)
             await self.db.incr("quiet_held")
             return True
-        source = await self.db.get_source(m.chat_id)
-        score = info.scores.get(uid) if info else None
-        text, link = render_vacancy(m, source, flt, info, score)
-        markup = vacancy_kb(link, m.chat_id, m.message_id, draft=self.ai_on)
+        await self._send_card(user, m, info)
+        return True
+
+    async def _send_card(self, user: User, m: StoredMessage, info: Analysis | None = None) -> None:
+        text, kb, link = await self.card(user, m, info)
 
         async def on_sent():
             await self.db.incr("vacancies_sent")
 
         async def on_fail():
-            await self.db.unreserve_sent(uid, m.text_hash)
+            await self.db.unreserve_sent(user.id, m.text_hash)
 
-        self.sender.put(Outgoing(uid, text, link, on_fail=on_fail, on_sent=on_sent, markup=markup))
-        return True
+        self.sender.put(Outgoing(user.id, text, link, on_fail=on_fail, on_sent=on_sent, markup=kb))
+
+    async def card(self, user: User, m: StoredMessage, info: Analysis | None = None, nav=None):
+        """Карточка вакансии: (текст, кнопки, ссылка). nav — кнопки листания, если открыта из списка."""
+        info = info or await self.cached_info(m, user)
+        source = await self.db.get_source(m.chat_id)
+        flt = await self.db.get_filter(user.id)
+        score = info.scores.get(user.id) if info else None
+        text, link = render_vacancy(m, source, flt, info, score, self.theme_for(user), self.tz_offset)
+        ref = (user.id, m.chat_id, m.message_id)
+        kb = vacancy_kb(link, m.chat_id, m.message_id, draft=self.ai_on, saved=await self.db.is_saved(*ref),
+                        applied=await self.db.is_applied(*ref), contact=find_contact(info.contact if info else ""),
+                        nav=nav)
+        return text, kb, link
+
+    async def cached_info(self, m: StoredMessage, user: User | None = None) -> Analysis | None:
+        """Разбор вакансии и оценка из базы, без обращения к AI."""
+        cached = await self.db.get_ai(m.text_hash)
+        info = Analysis.from_cache(cached) if cached else None
+        scores = await self.db.get_scores(m.text_hash, {user.id: user}) if user else {}
+        if scores:
+            info = info or Analysis()
+            info.scores = scores
+        return info
+
+    async def _send_pack(self, user: User, items: list[StoredMessage], title: str) -> None:
+        """Много вакансий сразу: один аккуратный список вместо десятков сообщений."""
+        rows = []
+        for m in items:
+            info = await self.cached_info(m, user)
+            score = info.scores.get(user.id, (None, ""))[0] if info else None
+            rows.append((score if score is not None else -1, m.date, m, info))
+        rows.sort(key=lambda r: r[:2], reverse=True)
+        icon = self.theme_for(user).score_icon
+        lines = [title, ""]
+        self.forget_feed(user.id)
+        self._feeds[(user.id, "pack")] = Feed([await self._feed_item(user.id, m, info, new=False)
+                                               for *_, m, info in rows], time.monotonic())
+        for i, (score, _, m, info) in enumerate(rows[:PACK_LINES], 1):
+            points = f"{icon} {score} · " if score >= 0 else ""
+            lines.append(f"{i}. {points}{brief(m, info).short(await self._link(m))}")
+        if len(rows) > PACK_LINES:
+            lines.append(f"\n…и ещё {len(rows) - PACK_LINES}")
+
+        async def on_sent():
+            await self.db.incr("vacancies_sent", len(items))
+
+        async def on_fail():
+            for m in items:
+                await self.db.unreserve_sent(user.id, m.text_hash)
+
+        self.sender.put(Outgoing(user.id, "\n".join(lines), on_sent=on_sent, on_fail=on_fail,
+                                 markup=markup([[btn("👀 Смотреть по одной", "n:b:o:pack:0", BLUE)]])))
 
     async def _filter_by_ai(self, uid: int, items: list[StoredMessage], users: dict[int, User],
                             infos: dict[str, Analysis | None]) -> list[StoredMessage]:
@@ -345,74 +526,134 @@ class VacancyService:
             matches = {uid: items[-self.max_backlog * 2:] for uid, items in matches.items()}
         infos = await self._ai_for(matches, users, BACKLOG_AI_BUDGET if backlog else None)
         total = 0
-        night = self.is_quiet_now()
         for uid, items in matches.items():
-            flt = filters[uid]
-            quiet = night and bool(users.get(uid) and users[uid].quiet)
+            user = users.get(uid)
+            if user is None:
+                continue
+            hold = self.holds(user)
             items = await self._filter_by_ai(uid, items, users, infos)
             if backlog:
                 items = items[-self.max_backlog:]   # самые свежие
-                if len(items) >= BACKLOG_HEADER_MIN and not quiet:
-                    self.sender.put(Outgoing(uid, f"🗂 Найдено {len(items)} вакансий за время простоя. Присылаю…"))
+            if len(items) >= PACK_FROM and not hold:
+                items = [m for m in items if await self.db.reserve_sent(uid, m)]
+                if items:
+                    await self._send_pack(user, items, f"🗂 <b>Пока меня не было, нашлось {len(items)} "
+                                                       f"{plural(len(items))}</b>" if backlog else
+                                          f"📬 <b>{len(items)} {plural(len(items), 'новая', 'новые', 'новых')} "
+                                          f"{plural(len(items))}</b>")
+                total += len(items)
+                continue
             for m in items:
-                if await self._enqueue(uid, m, flt, infos.get(m.text_hash), quiet=quiet):
+                if await self._enqueue(user, m, infos.get(m.text_hash), hold=hold):
                     total += 1
         return total
 
-    async def recent_for_user(self, uid: int, days: int | None = None) -> int:
-        """Кнопка «Что нашлось за последние дни»: присылает ещё не отправленные подходящие вакансии."""
-        days = days or self.lookback_days
-        msgs = await self.db.recent_messages(now() - days * 86400)
-        flt = await self.db.get_filter(uid)
-        items = (await self.find_matches(msgs, {uid: flt})).get(uid, [])[-RECENT_LIMIT * 2:]
-        user = await self.db.get_user(uid)
-        users = {uid: user} if user else {}
-        if user:
-            await self.batch_scores(user, items)
-        infos = await self._ai_for({uid: items}, users, RECENT_AI_BUDGET)
-        items = (await self._filter_by_ai(uid, items, users, infos))[-RECENT_LIMIT:]
+    # ---------- «🔎 Вакансии»: список и карточки ----------
+    def forget_feed(self, uid: int) -> None:
+        """Поиск изменился — при следующем открытии список соберётся заново."""
+        for key in [k for k in self._feeds if k[0] == uid]:
+            del self._feeds[key]
+
+    def forget_saved(self, uid: int) -> None:
+        self._feeds.pop((uid, "saved"), None)
+
+    def hide(self, uid: int, text_hash: str) -> None:
+        """«👎» в списке: убираем вакансию из уже собранных списков."""
+        for key, feed in self._feeds.items():
+            if key[0] == uid:
+                for i in feed.items:
+                    i.hidden = i.hidden or i.text_hash == text_hash
+
+    async def feed(self, uid: int, mode: str = "date", fresh: bool = False) -> Feed:
+        """Подходящие вакансии за неделю. Новые оценивает AI (пачками), остальное берётся из базы."""
+        if mode == "pack" and (uid, "pack") in self._feeds:
+            return self._feeds[(uid, "pack")]
+        key = (uid, "saved" if mode == "saved" else "all")
+        async with self._feed_locks[uid]:
+            got = self._feeds.get(key)
+            if got and not fresh and time.monotonic() - got.at < FEED_FRESH:
+                return got
+            user = await self.db.get_user(uid)
+            if user is None:
+                return Feed()
+            if mode == "saved":
+                msgs = await self.db.list_saved(uid, FEED_LIMIT)
+            else:
+                flt = await self.db.get_filter(uid)
+                msgs = await self.matching(flt, limit=FEED_LIMIT, skip=await self.db.disliked_hashes(uid))
+                await self.batch_scores(user, msgs[::-1])
+            items = []
+            for m in msgs:
+                info = await self.cached_info(m, user)
+                if mode != "saved" and not (self.passes_ai(user, info) and self.passes_salary(user, info, m.text)):
+                    continue
+                items.append(await self._feed_item(uid, m, info, new=not await self.db.was_sent(uid, m)))
+            if len(self._feeds) > 500:
+                self._feeds.clear()
+            self._feeds[key] = Feed(items, time.monotonic())
+            return self._feeds[key]
+
+    def feed_ready(self, uid: int) -> bool:
+        """Список уже собран — покажем сразу, без «подбираю…»."""
+        got = self._feeds.get((uid, "all"))
+        return bool(got) and time.monotonic() - got.at < FEED_FRESH
+
+    async def _feed_item(self, uid: int, m: StoredMessage, info: Analysis | None, new: bool) -> FeedItem:
+        score = info.scores.get(uid, (None, ""))[0] if info else None
+        return FeedItem(m.chat_id, m.message_id, m.text_hash, m.date, brief(m, info), await self._link(m), score,
+                        is_new=new)
+
+    async def mark_seen(self, uid: int, items: list[FeedItem]) -> None:
+        """Показали в списке — отдельным сообщением уже не пришлём."""
+        for i in items:
+            if i.is_new:
+                m = await self.db.get_message(i.chat_id, i.message_id)
+                if m:
+                    await self.db.reserve_sent(uid, m)
+
+    async def count_new(self, user: User) -> int:
+        """Сколько подходящих вакансий человек ещё не видел (для главного экрана, без запросов к AI)."""
+        msgs = await self.matching(await self.db.get_filter(user.id), limit=FEED_LIMIT,
+                                   skip=await self.db.disliked_hashes(user.id))
         n = 0
-        for m in items:
-            if await self._enqueue(uid, m, flt, infos.get(m.text_hash)):
-                n += 1
+        for m in msgs:
+            if await self.db.was_sent(user.id, m):
+                continue
+            info = await self.cached_info(m, user)
+            known = not user.profile or bool(info and info.scores)
+            n += known and self.passes_ai(user, info) and self.passes_salary(user, info, m.text)
         return n
 
-    async def send_saved(self, uid: int, limit: int = 10) -> int:
-        """«⭐ Сохранённые»: присылает сохранённые вакансии ещё раз."""
-        items = await self.db.list_saved(uid, limit)
-        flt = await self.db.get_filter(uid)
-        for m in items:
-            source = await self.db.get_source(m.chat_id)
-            cached = await self.db.get_ai(m.text_hash)
-            info = Analysis.from_cache(cached) if cached else None
-            text, link = render_vacancy(m, source, flt, info, None)
-            self.sender.put(Outgoing(uid, text, link,
-                                     markup=vacancy_kb(link, m.chat_id, m.message_id, draft=self.ai_on, saved=True)))
-        return len(items)
-
-    async def _render_again(self, uid: int, m: StoredMessage, flt: UserFilter, **kb) -> None:
-        source = await self.db.get_source(m.chat_id)
-        cached = await self.db.get_ai(m.text_hash)
-        info = Analysis.from_cache(cached) if cached else None
-        user = await self.db.get_user(uid)
-        score = (await self.db.get_scores(m.text_hash, {uid: user})).get(uid) if user else None
-        text, link = render_vacancy(m, source, flt, info, score)
-        self.sender.put(Outgoing(uid, text, link,
-                                 markup=vacancy_kb(link, m.chat_id, m.message_id, draft=self.ai_on, **kb)))
-
+    # ---------- отложенное: утро и подборки ----------
     async def flush_pending(self) -> int:
-        """Утро: присылает вакансии, отложенные в тихие часы, одной пачкой."""
+        """Раз в минуту: отправляет отложенное тем, у кого закончилась ночь или настало время подборки."""
+        waiting = set(await self.db.users_with_pending())
         total = 0
-        for uid in await self.db.users_with_pending():
-            items = await self.db.take_pending(uid)
+        for uid, user in (await self.db.active_users()).items():
+            scheduled = user.delivery in DELIVERY_HOURS
+            if scheduled:
+                slot = self.slot(user)
+                if not slot or await self.db.kv_get(f"slot:{uid}") == slot:
+                    continue
+                await self.db.kv_set(f"slot:{uid}", slot)
+            elif user.quiet and self.is_quiet_now(user):
+                continue
+            if uid not in waiting:
+                continue
+            items = (await self.db.take_pending(uid))[-self.max_backlog:]
             if not items:
                 continue
-            flt = await self.db.get_filter(uid)
-            word = plural(len(items))
-            self.sender.put(Outgoing(uid, f"🌅 Доброе утро! За ночь нашлось {len(items)} {word}. Присылаю 👇"))
-            for m in items[-self.max_backlog:]:
-                await self._render_again(uid, m, flt)
-                total += 1
+            n = len(items)
+            found = f"{plural(n, 'нашлась', 'нашлись', 'нашлось')} {n} {plural(n)}"
+            title = f"📬 <b>Подборка для вас: {n} {plural(n)}</b>" if scheduled else \
+                    f"🌅 <b>Доброе утро! За ночь {found}</b>"
+            total += n
+            if n >= PACK_FROM:
+                await self._send_pack(user, items, title)
+                continue
+            self.sender.put(Outgoing(uid, title + " 👇"))
+            for m in items:
+                await self._send_card(user, m)
         return total
 
     async def send_digest(self, uid: int) -> bool:
@@ -420,39 +661,41 @@ class VacancyService:
         top = await self.db.top_sent(uid, self.clock() - 86400, 5)
         if not top:
             return False
-        lines = ["🏆 <b>Топ-5 вакансий за сутки</b> (по оценке AI для вас)", ""]
+        user = await self.db.get_user(uid)
+        theme = self.theme_for(user)
+        lines = [f"{theme.garland}🏆 <b>Лучшее за сутки</b>", ""]
         for i, (m, score, reason) in enumerate(top, 1):
-            title = escape(await self.title_of(m))
-            link = await self._link(m)
-            name = f'<a href="{link}">{title}</a>' if link else title
-            lines.append(f"{i}. 🎯 {score}/10 — {name}")
+            b = brief(m, await self.cached_info(m))
+            lines.append(f"{i}. {theme.score_icon} {score}/10 · {b.short(await self._link(m))}")
             if reason:
-                lines.append(f"    <i>{escape(reason[:150])}</i>")
-        lines += ["", "Откликнулись? Жмите «✅ Откликнулся» под вакансией — список в «✅ Мои отклики»."]
-        self.sender.put(Outgoing(uid, "\n".join(lines)))
+                lines.append(f"      {escape(reason[:120])}")
+        kb = markup([[btn("👀 Открыть список", "n:b:l:top:0", BLUE)]])
+        self.sender.put(Outgoing(uid, "\n".join(lines), markup=kb))
         return True
 
-    async def send_applied(self, uid: int, limit: int = 30) -> int:
-        """«✅ Мои отклики»: список, куда человек уже откликнулся."""
+    async def applied_view(self, uid: int, limit: int = 25) -> tuple[str, object]:
+        """«✅ Мои отклики»: куда человек уже откликнулся и чем закончилось."""
         items = await self.db.list_applied(uid, limit)
+        home = btn("‹ Меню", "go:home")
         if not items:
-            return 0
+            return ("✅ <b>Мои отклики</b>\n\nПока пусто. Откликнулись на вакансию — нажмите под ней «✅ Откликнулся».\n\n"
+                    "Я запомню, куда и когда вы писали, через 6 дней спрошу, ответили ли, и посчитаю, "
+                    "сколько откликов доходит до собеседования.",
+                    markup([[btn("👀 Смотреть вакансии", "b:l:auto:0", BLUE)], [home]]))
         f = await self.db.funnel(uid)
-        lines = [f"✅ <b>Мои отклики</b> — {f['total']}", funnel_line(f), ""]
-        for i, (m, at, stage) in enumerate(items, 1):
-            title = escape(await self.title_of(m))
+        lines = [f"✅ <b>Мои отклики · {f['total']}</b>", funnel_line(f), ""]
+        for m, at, stage in items:
+            b = brief(m, await self.cached_info(m))
             link = await self._link(m)
-            name = f'<a href="{link}">{title}</a>' if link else title
-            when = time.strftime("%d.%m", time.gmtime(at + self.tz_offset * 3600))
-            lines.append(f"{STAGE_LABELS.get(stage, '⏳')} {when} — {name}")
-        lines += ["", "⏳ ждём ответа · 🎤 собеседование · 🎉 оффер · ❌ отказ · 🤷 не ответили",
-                  "Через 6 дней после отклика я сам спрошу, ответили ли вам. Убрать отметку — нажмите "
-                  "«✅ Откликнулся ✔️» под вакансией ещё раз."]
-        from .bot.keyboards import inline
-        markup = inline([[("✏️ Обновить статусы", "ap:review")]]) if any(st in ("", "interview")
-                                                                         for *_, st in items) else None
-        self.sender.put(Outgoing(uid, "\n".join(lines), markup=markup))
-        return len(items)
+            name = escape(b.title[:60])
+            name = f'<a href="{escape(link)}">{name}</a>' if link else name
+            day = time.strftime("%d.%m", time.gmtime(at + self.tz_offset * 3600))
+            lines.append(f"{STAGE_LABELS.get(stage, '⏳')} {day} · {name}" +
+                         (f" — {escape(b.company[:30])}" if b.company else ""))
+        lines += ["", "⏳ ждём · 🎤 собеседование · 🎉 оффер · ❌ отказ · 🤷 не ответили"]
+        rows = [[btn("✏️ Обновить статусы", "ap:review", BLUE)]] if any(st in ("", "interview")
+                                                                      for *_, st in items) else []
+        return "\n".join(lines), markup(rows + [[home]])
 
     # ---------- напоминания об откликах ----------
     async def followup_message(self, uid: int, chat_id: int, message_id: int, stage: str, applied_at: int) -> bool:
@@ -466,7 +709,7 @@ class VacancyService:
         if stage == "interview":
             text = f"🎤 Как прошло собеседование?\n{name}"
         else:
-            text = f"⏰ {days} {days_word(days)} назад вы откликнулись:\n{name}\n\nВам ответили?"
+            text = f"⏰ {days} {day_word(days)} назад вы откликнулись:\n{name}\n\nВам ответили?"
         self.sender.put(Outgoing(uid, text, markup=followup_kb(chat_id, message_id, stage)))
         return True
 
@@ -532,13 +775,14 @@ class VacancyService:
         total = await self.db.funnel(uid)
         start = time.strftime("%d.%m", time.gmtime(self.clock() - 6 * 86400 + self.tz_offset * 3600))
         end = time.strftime("%d.%m", time.gmtime(self.clock() + self.tz_offset * 3600))
-        lines = [f"📊 <b>Итоги недели</b> · {start}–{end}", ""]
+        theme = self.theme_for(await self.db.get_user(uid))
+        lines = [f"{theme.garland}📊 <b>Итоги недели</b> · {start}–{end}", ""]
         if st["total"]:
             good = f" (🎯 8+ из 10: {st['good']})" if st["good"] else ""
             lines.append(f"📨 Прислал вакансий: <b>{st['total']}</b>{good}")
         else:
-            lines.append("📨 Подходящих вакансий за неделю не было. Попробуйте добавить слова в «🔍 Искать» "
-                         "или описать шире «🧠 Мой профиль».")
+            lines.append("📨 Подходящих вакансий за неделю не было. Попробуйте расширить поиск: "
+                         "«🎯 Мой поиск» — добавьте профессию или город.")
         lines.append(f"✅ Откликов за неделю: <b>{week['total']}</b>" +
                      (f" · 🎤 собеседований: {week.get('interview', 0) + week.get('offer', 0)}"
                       if week.get("interview") or week.get("offer") else ""))
@@ -599,14 +843,52 @@ class VacancyService:
 
     async def title_of(self, m: StoredMessage) -> str:
         cached = await self.db.get_ai(m.text_hash)
-        if cached and cached.get("title"):
-            return str(cached["title"])
-        first = next((ln.strip() for ln in m.text.splitlines() if tokenize(ln)), "")
-        return first[:100]
+        return str(cached["title"]) if cached and cached.get("title") else clean_title(first_line(m.text), 100)
+
+    # ---------- срок доступа ----------
+    async def access_tick(self) -> int:
+        """Днём: предупреждает за 2 дня до конца доступа и сообщает, когда он закончился."""
+        if not REMIND_FROM <= self.local_hour() < REMIND_TO:
+            return 0
+        n = 0
+        for u in await self.db.list_users():
+            if not u.access_until or u.id == self.admin_id or u.blocked:
+                continue
+            left = u.access_until - self.clock()
+            stage = 2 if left <= 0 else 1 if left <= WARN_DAYS * 86400 else 0
+            if stage <= u.access_warned:
+                continue
+            await self.db.update_user(u.id, access_warned=stage)
+            text, kb = self.access_view(u)
+            self.sender.put(Outgoing(u.id, text, markup=kb))
+            n += 1
+        return n
+
+    def access_view(self, user: User) -> tuple[str, object]:
+        """Экран «Доступ»: до какого числа, как продлить."""
+        until = time.strftime("%d.%m.%Y", time.gmtime(user.access_until + self.tz_offset * 3600))
+        rows = []
+        if self.stars_price:
+            rows.append([btn(f"⭐️ Продлить на 30 дней · {self.stars_price} звёзд", "pay:buy", BLUE)])
+        rows.append([btn("🎟 Ввести код", "pay:code")])
+        if self.admin_username:
+            rows[-1].append(url_btn("💬 Написать админу", f"https://t.me/{self.admin_username}"))
+        if self.has_access(user):
+            days = max(1, round((user.access_until - self.clock()) / 86400)) if user.access_until else 0
+            text = (f"⏳ <b>Доступ до {until}</b> (ещё {days} {day_word(days)})\n\nПродлите заранее, чтобы вакансии "
+                    "приходили без перерыва." if days else "✅ <b>Доступ без ограничения срока</b>")
+        else:
+            text = (f"🔒 <b>Доступ закончился {until}</b>\n\nПоиск на паузе: новые вакансии не приходят. "
+                    "Ваши настройки, избранное и отклики сохранены — после продления всё продолжит работать.")
+        return text, markup(rows)
 
     async def week_top(self, uid: int, limit: int = 5) -> list:
         return await self.db.top_sent(uid, self.clock() - 7 * 86400, limit)
 
     def notify_admin(self, text: str) -> None:
+        """Тревога админу обычным текстом."""
+        self.tell_admin(f"⚠️ {escape(text)}")
+
+    def tell_admin(self, html: str) -> None:
         if self.admin_id:
-            self.sender.put(Outgoing(self.admin_id, f"⚠️ {escape(text)}"))
+            self.sender.put(Outgoing(self.admin_id, html))

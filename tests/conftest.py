@@ -12,8 +12,15 @@ class FakeOutbox:
 
     def __init__(self):
         self.items: list[Outgoing] = []
+        self.errors: list[str] = []
 
     async def send(self, item: Outgoing) -> None:
+        from .harness import check_markup, check_text
+        try:                                   # те же строгие правила, что у настоящего Telegram
+            check_text(item.text, 1024 if item.photo else 4096)
+            check_markup(item.markup)
+        except AssertionError as e:
+            self.errors.append(str(e))
         self.items.append(item)
 
     def to(self, chat_id: int) -> list[Outgoing]:
@@ -30,7 +37,9 @@ async def db(tmp_path):
 
 @pytest.fixture
 async def outbox():
-    return FakeOutbox()
+    box = FakeOutbox()
+    yield box
+    assert not box.errors, box.errors
 
 
 @pytest.fixture
@@ -55,6 +64,7 @@ class FakeAI:
         self.calls = 0
         self.down = False
         self.scores = {}          # uid -> оценка
+        self.heard = "Ищу стажировку SOC в Астане"
         self.llm = type("L", (), {"has_vision": lambda self: True})()
 
     def available(self):
@@ -86,10 +96,20 @@ class FakeAI:
         return {"profile": "Ищет: " + profile, "include": ["soc", "pentest"], "exclude": ["senior"],
                 "required": []}
 
-    async def draft_reply(self, vacancy, about, name, lang="auto"):
+    async def draft_reply(self, vacancy, about, name, lang="auto", again=False):
+        if self.down:
+            from jobbot.ai import AIUnavailable
+            raise AIUnavailable("down")
         if lang == "en":
             return f"Hello! I am {name}."
-        return f"Здравствуйте! Я {name}. {about[:20]}"
+        return f"Здравствуйте! Я {name}. {about[:20]}" + (" (вариант 2)" if again else "")
+
+    def has_voice(self):
+        return True
+
+    async def transcribe(self, audio):
+        assert audio
+        return self.heard
 
     async def read_image(self, image, caption=""):
         return "Требуется SOC аналитик, Астана, писать @hr_pic"

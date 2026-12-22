@@ -69,7 +69,7 @@ async def test_sender_retry_after_and_blocked():
     s.put(Outgoing(2, "b"))
     await asyncio.wait_for(s.join(), 5)
     task.cancel()
-    assert calls == [1, 1, 2]     # первое сообщение повторено после RetryAfter
+    assert calls == [1, 2, 1]     # пока ждём первого, второй получает своё; потом повтор первому
     assert blocked == [2]
 
 

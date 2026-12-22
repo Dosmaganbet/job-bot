@@ -3,14 +3,17 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import secrets
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from pathlib import Path
 
 import aiosqlite
 
 from .filters import KINDS, UserFilter
+
+log = logging.getLogger(__name__)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
@@ -138,6 +141,15 @@ CREATE TABLE IF NOT EXISTS feeds (
     last_error TEXT,
     items      INTEGER NOT NULL DEFAULT 0
 );
+-- оплаты доступа звёздами Telegram (charge_id нужен для возврата)
+CREATE TABLE IF NOT EXISTS payments (
+    charge_id   TEXT PRIMARY KEY,
+    user_id     INTEGER NOT NULL,
+    stars       INTEGER NOT NULL,
+    days        INTEGER NOT NULL,
+    paid_at     INTEGER NOT NULL,
+    refunded_at INTEGER NOT NULL DEFAULT 0
+);
 -- служебные значения (когда был последний бэкап и т.п.)
 CREATE TABLE IF NOT EXISTS kv (
     name  TEXT PRIMARY KEY,
@@ -155,6 +167,28 @@ MIGRATIONS = {
         "weekly": "INTEGER NOT NULL DEFAULT 1",  # отчёт по воскресеньям
         "remind": "INTEGER NOT NULL DEFAULT 1",  # напоминать «Ответили на отклик?»
         "min_salary": "INTEGER NOT NULL DEFAULT 0",  # не присылать вакансии с зарплатой ниже (тенге)
+        # --- версия 4 ---
+        "wish": "TEXT NOT NULL DEFAULT ''",      # «кого ищу» словами самого человека
+        "tuned": "INTEGER NOT NULL DEFAULT 0",   # после этого меняли поиск кнопками — уточнить профиль для AI
+        "cities": "TEXT NOT NULL DEFAULT ''",    # «📍 Где»: id городов через запятую
+        "level": "TEXT NOT NULL DEFAULT ''",     # опыт: intern / junior / middle / senior
+        "min_score": "INTEGER NOT NULL DEFAULT 0",   # точность: 0 — как у всех, -1 — без AI, иначе порог 1–10
+        "delivery": "TEXT NOT NULL DEFAULT 'now'",   # now / twice / daily — когда присылать
+        "q_from": "INTEGER NOT NULL DEFAULT -1",     # свои тихие часы (-1 — как в .env)
+        "q_to": "INTEGER NOT NULL DEFAULT -1",
+        "theme": "TEXT NOT NULL DEFAULT ''",     # новогодний режим: '' — как у всех, on / off
+        "menu_ver": "TEXT NOT NULL DEFAULT ''",  # какие кнопки меню сейчас у человека внизу
+        "goal": "TEXT NOT NULL DEFAULT ''",      # цель на новый год
+        "blocked": "INTEGER NOT NULL DEFAULT 0", # заблокировал бота (вернётся — включим поиск сами)
+        "last_seen": "INTEGER NOT NULL DEFAULT 0",
+        "access_until": "INTEGER NOT NULL DEFAULT 0",    # 0 — без срока, иначе до этого времени
+        "access_warned": "INTEGER NOT NULL DEFAULT 0",   # 1 — предупредили за 2 дня, 2 — сообщили об окончании
+    },
+    "invites": {
+        "days": "INTEGER NOT NULL DEFAULT 0",    # на сколько дней даёт доступ (0 — без срока)
+    },
+    "dislikes": {
+        "reason": "TEXT NOT NULL DEFAULT ''",    # что не так: должность, город, зарплата, опыт
     },
     "messages": {
         "url": "TEXT",                           # ссылка на вакансию с сайта (для Telegram — пусто)
@@ -192,6 +226,25 @@ class User:
     weekly: bool = False
     remind: bool = False
     min_salary: int = 0
+    wish: str = ""
+    tuned: bool = False
+    cities: str = ""
+    level: str = ""
+    min_score: int = 0
+    delivery: str = "now"
+    q_from: int = -1
+    q_to: int = -1
+    theme: str = ""
+    menu_ver: str = ""
+    goal: str = ""
+    blocked: bool = False
+    last_seen: int = 0
+    access_until: int = 0
+    access_warned: int = 0
+
+    @property
+    def city_list(self) -> list[str]:
+        return [c for c in self.cities.split(",") if c]
 
     @property
     def profile_ver(self) -> str:
@@ -202,9 +255,14 @@ def profile_version(profile: str) -> str:
     return hashlib.sha1(profile.strip().lower().encode("utf-8")).hexdigest()[:12]
 
 
+_BOOL_FIELDS = {"paused", "quiet", "digest", "weekly", "remind", "tuned", "blocked"}
+_USER_FIELDS = tuple(f.name for f in fields(User))
+# что можно менять через update_user()
+_EDITABLE = set(_USER_FIELDS) - {"id", "joined_at", "profile"}
+
+
 def _user(r) -> User:
-    return User(r["id"], r["name"], r["joined_at"], bool(r["paused"]), r["profile"] or "", r["about"] or "",
-                bool(r["quiet"]), bool(r["digest"]), bool(r["weekly"]), bool(r["remind"]), r["min_salary"] or 0)
+    return User(**{f: bool(r[f]) if f in _BOOL_FIELDS else r[f] for f in _USER_FIELDS})
 
 
 @dataclass
@@ -249,8 +307,24 @@ class Database:
         await self._migrate()
         await self.conn.commit()
 
+    async def _backup_before_upgrade(self) -> None:
+        """Перед обновлением структуры сохраняет копию базы рядом: bot.before-upgrade.db."""
+        if self.path == ":memory:" or not await self._one("SELECT 1 FROM users LIMIT 1"):
+            return
+        dest = Path(self.path).with_suffix(".before-upgrade.db")
+        dest.unlink(missing_ok=True)
+        await self.conn.commit()
+        await self.conn.execute("VACUUM INTO ?", (str(dest),))
+        log.info("База обновляется до новой версии, копия прежней — %s", dest.name)
+
     async def _migrate(self) -> None:
         added = set()
+        have_users = {r["name"] for r in await self._all("PRAGMA table_info(users)")}
+        if not set(MIGRATIONS["users"]) <= have_users:
+            try:
+                await self._backup_before_upgrade()
+            except Exception:                        # нет места на диске и т.п. — обновлению это не мешает
+                log.exception("Не удалось сделать копию базы перед обновлением")
         for table, cols in MIGRATIONS.items():
             have = {r["name"] for r in await self._all(f"PRAGMA table_info({table})")}
             for col, decl in cols.items():
@@ -260,6 +334,8 @@ class Database:
         if ("applied", "remind_at") in added:   # отклики из прошлой версии: тоже спросить «Ответили?»
             await self.conn.execute("UPDATE applied SET remind_at = applied_at + ?, updated_at = applied_at",
                                     (FOLLOWUP_DAYS * 86400,))
+        if ("users", "wish") in added:           # описания из прошлой версии люди писали сами
+            await self.conn.execute("UPDATE users SET wish = profile")
 
     async def close(self) -> None:
         if self.conn:
@@ -280,36 +356,78 @@ class Database:
             return await cur.fetchone()
 
     # ---------- приглашения ----------
-    async def create_invite(self) -> str:
+    async def create_invite(self, days: int = 0) -> str:
+        """Одноразовый код. days — на сколько дней даёт доступ (0 — без срока)."""
         code = secrets.token_hex(4).upper()
-        await self._exec("INSERT INTO invites(code, created_at) VALUES (?, ?)", (code, now()))
+        await self._exec("INSERT INTO invites(code, created_at, days) VALUES (?, ?, ?)", (code, now(), days))
         return code
 
     async def use_invite(self, code: str, user_id: int, name: str) -> bool:
-        """Если код существует и не использован — регистрирует пользователя."""
+        """Если код существует и не использован — открывает доступ (новому) или продлевает его."""
         code = code.strip().upper()
-        cur = await self.conn.execute(
-            "UPDATE invites SET used_by = ?, used_at = ? WHERE code = ? AND used_by IS NULL",
-            (user_id, now(), code),
-        )
+        cur = await self._exec("UPDATE invites SET used_by = ?, used_at = ? WHERE code = ? AND used_by IS NULL",
+                               (user_id, now(), code))
         if cur.rowcount != 1:
-            await self.conn.rollback()
             return False
-        await self.conn.execute(
-            "INSERT OR IGNORE INTO users(id, name, joined_at, invite_code) VALUES (?, ?, ?, ?)",
-            (user_id, name, now(), code),
-        )
-        await self.conn.commit()
+        days = (await self._one("SELECT days FROM invites WHERE code = ?", (code,)))["days"]
+        if await self.get_user(user_id) is None:
+            await self._exec("INSERT OR IGNORE INTO users(id, name, joined_at, invite_code, access_until) "
+                             "VALUES (?, ?, ?, ?, ?)",
+                             (user_id, name, now(), code, now() + days * 86400 if days else 0))
+        elif days:
+            await self.extend_access(user_id, days)
+        else:
+            await self.update_user(user_id, access_until=0, access_warned=0)
         return True
+
+    async def invite_exists(self, code: str) -> bool:
+        return bool(await self._one("SELECT 1 FROM invites WHERE code = ? AND used_by IS NULL",
+                                    (code.strip().upper(),)))
 
     async def list_invites(self) -> list[aiosqlite.Row]:
         return await self._all("SELECT * FROM invites WHERE used_by IS NULL ORDER BY created_at DESC")
 
     # ---------- пользователи ----------
-    async def add_user(self, user_id: int, name: str) -> None:
+    async def add_user(self, user_id: int, name: str, trial_days: int = 0) -> None:
         await self._exec(
-            "INSERT OR IGNORE INTO users(id, name, joined_at) VALUES (?, ?, ?)", (user_id, name, now())
+            "INSERT OR IGNORE INTO users(id, name, joined_at, access_until) VALUES (?, ?, ?, ?)",
+            (user_id, name, now(), now() + trial_days * 86400 if trial_days else 0)
         )
+
+    async def update_user(self, user_id: int, **values) -> None:
+        """Меняет поля пользователя: update_user(5, theme="on", delivery="daily")."""
+        assert values and set(values) <= _EDITABLE, values
+        cols = ", ".join(f"{k} = ?" for k in values)
+        args = tuple(int(v) if isinstance(v, bool) else v for v in values.values())
+        await self._exec(f"UPDATE users SET {cols} WHERE id = ?", (*args, user_id))
+
+    # ---------- срок доступа и оплаты ----------
+    async def extend_access(self, user_id: int, days: int) -> int:
+        """Продлевает доступ на days дней от конца текущего срока (или от сегодня). Возвращает новый срок.
+        У кого доступ без срока, тот так и остаётся без срока."""
+        u = await self.get_user(user_id)
+        if u is None or not u.access_until:
+            return 0
+        until = max(u.access_until, now()) + days * 86400
+        await self.update_user(user_id, access_until=until, access_warned=0)
+        return until
+
+    async def add_payment(self, charge_id: str, user_id: int, stars: int, days: int) -> bool:
+        """False — эта оплата уже записана (Telegram может прислать уведомление повторно)."""
+        cur = await self._exec("INSERT OR IGNORE INTO payments(charge_id, user_id, stars, days, paid_at) "
+                               "VALUES (?, ?, ?, ?, ?)", (charge_id, user_id, stars, days, now()))
+        return cur.rowcount == 1
+
+    async def last_payment(self, user_id: int) -> aiosqlite.Row | None:
+        return await self._one("SELECT * FROM payments WHERE user_id = ? AND refunded_at = 0 "
+                               "ORDER BY paid_at DESC LIMIT 1", (user_id,))
+
+    async def mark_refunded(self, charge_id: str) -> None:
+        await self._exec("UPDATE payments SET refunded_at = ? WHERE charge_id = ?", (now(), charge_id))
+
+    async def payment_totals(self) -> tuple[int, int]:
+        r = await self._one("SELECT COUNT(*) AS n, COALESCE(SUM(stars), 0) AS s FROM payments WHERE refunded_at = 0")
+        return r["n"], r["s"]
 
     async def get_user(self, user_id: int) -> User | None:
         r = await self._one("SELECT * FROM users WHERE id = ?", (user_id,))
@@ -330,6 +448,7 @@ class Database:
         return cur.rowcount > 0
 
     async def set_profile(self, user_id: int, profile: str) -> None:
+        """Описание, по которому AI оценивает вакансии. Старые оценки после этого не действуют."""
         await self._exec("UPDATE users SET profile = ? WHERE id = ?", (profile.strip(), user_id))
         await self._exec("DELETE FROM ai_scores WHERE user_id = ?", (user_id,))
 
@@ -344,7 +463,9 @@ class Database:
         await self._exec("UPDATE users SET min_salary = ? WHERE id = ?", (max(0, int(amount)), user_id))
 
     async def active_users(self) -> dict[int, User]:
-        rows = await self._all("SELECT * FROM users WHERE paused = 0")
+        """Кому сейчас присылать: не на паузе и доступ не закончился."""
+        rows = await self._all("SELECT * FROM users WHERE paused = 0 AND (access_until = 0 OR access_until > ?)",
+                               (now(),))
         return {r["id"]: _user(r) for r in rows}
 
     async def set_paused(self, user_id: int, paused: bool) -> None:
@@ -364,6 +485,11 @@ class Database:
 
     async def list_words(self, user_id: int) -> list[aiosqlite.Row]:
         return await self._all("SELECT * FROM keywords WHERE user_id = ? ORDER BY kind, word", (user_id,))
+
+    async def remove_words(self, user_id: int, kind: str, words: list[str]) -> None:
+        await self.conn.executemany("DELETE FROM keywords WHERE user_id = ? AND kind = ? AND word = ?",
+                                    [(user_id, kind, w) for w in words])
+        await self.conn.commit()
 
     async def delete_word(self, user_id: int, word_id: int) -> bool:
         cur = await self._exec("DELETE FROM keywords WHERE id = ? AND user_id = ?", (word_id, user_id))
@@ -386,17 +512,20 @@ class Database:
         lists: dict[str, list[str]] = {k: [] for k in KINDS}
         for r in await self.list_words(user_id):
             lists[r["kind"]].append(r["word"])
-        return UserFilter(**lists)
+        r = await self._one("SELECT cities FROM users WHERE id = ?", (user_id,))
+        return UserFilter(**lists, cities=[c for c in r["cities"].split(",") if c] if r else [])
 
     async def active_filters(self) -> dict[int, UserFilter]:
-        """Фильтры всех пользователей, которые не на паузе."""
+        """Фильтры всех, кому сейчас присылаем вакансии (см. active_users)."""
         rows = await self._all(
-            "SELECT k.user_id, k.kind, k.word FROM keywords k JOIN users u ON u.id = k.user_id "
-            "WHERE u.paused = 0"
+            "SELECT k.user_id, k.kind, k.word, u.cities FROM keywords k JOIN users u ON u.id = k.user_id "
+            "WHERE u.paused = 0 AND (u.access_until = 0 OR u.access_until > ?) ORDER BY k.kind, k.word", (now(),)
         )
         lists: dict[int, dict[str, list[str]]] = {}
         for r in rows:
-            lists.setdefault(r["user_id"], {k: [] for k in KINDS})[r["kind"]].append(r["word"])
+            if r["user_id"] not in lists:
+                lists[r["user_id"]] = {k: [] for k in KINDS} | {"cities": [c for c in r["cities"].split(",") if c]}
+            lists[r["user_id"]][r["kind"]].append(r["word"])
         return {uid: UserFilter(**v) for uid, v in lists.items()}
 
     # ---------- группы-источники ----------
@@ -524,10 +653,21 @@ class Database:
         await self._exec("INSERT OR REPLACE INTO dislikes(user_id, text_hash, title, created_at) VALUES (?, ?, ?, ?)",
                          (user_id, text_hash, title[:120], now()))
 
+    async def remove_dislike(self, user_id: int, text_hash: str) -> None:
+        await self._exec("DELETE FROM dislikes WHERE user_id = ? AND text_hash = ?", (user_id, text_hash))
+
+    async def set_dislike_reason(self, user_id: int, text_hash: str, reason: str) -> None:
+        await self._exec("UPDATE dislikes SET reason = ? WHERE user_id = ? AND text_hash = ?",
+                         (reason, user_id, text_hash))
+
     async def recent_dislikes(self, user_id: int, limit: int = 8) -> list[str]:
-        rows = await self._all("SELECT title FROM dislikes WHERE user_id = ? AND title != '' "
+        """Что человеку не понравилось — для AI: «Менеджер по продажам (не та работа)»."""
+        rows = await self._all("SELECT title, reason FROM dislikes WHERE user_id = ? AND title != '' "
                                "ORDER BY created_at DESC LIMIT ?", (user_id, limit))
-        return [r["title"] for r in rows]
+        return [r["title"] + (f" ({r['reason']})" if r["reason"] else "") for r in rows]
+
+    async def disliked_hashes(self, user_id: int) -> set[str]:
+        return {r["text_hash"] for r in await self._all("SELECT text_hash FROM dislikes WHERE user_id = ?", (user_id,))}
 
     async def save_vacancy(self, user_id: int, chat_id: int, message_id: int) -> bool:
         cur = await self._exec("INSERT OR IGNORE INTO saved(user_id, chat_id, message_id, saved_at) VALUES (?, ?, ?, ?)",
@@ -538,6 +678,25 @@ class Database:
         cur = await self._exec("DELETE FROM saved WHERE user_id = ? AND chat_id = ? AND message_id = ?",
                                (user_id, chat_id, message_id))
         return cur.rowcount > 0
+
+    async def is_saved(self, user_id: int, chat_id: int, message_id: int) -> bool:
+        return bool(await self._one("SELECT 1 FROM saved WHERE user_id = ? AND chat_id = ? AND message_id = ?",
+                                    (user_id, chat_id, message_id)))
+
+    async def count_saved(self, user_id: int) -> int:
+        return (await self._one("SELECT COUNT(*) AS n FROM saved WHERE user_id = ?", (user_id,)))["n"]
+
+    async def count_sent(self, user_id: int, since: int = 0) -> int:
+        return (await self._one("SELECT COUNT(*) AS n FROM sent WHERE user_id = ? AND sent_at >= ?",
+                                (user_id, since)))["n"]
+
+    async def sent_total(self, since: int) -> int:
+        """Сколько вакансий получили все люди с момента since."""
+        return (await self._one("SELECT COUNT(*) AS n FROM sent WHERE sent_at >= ?", (since,)))["n"]
+
+    async def count_messages(self, chat_id: int, since: int) -> int:
+        return (await self._one("SELECT COUNT(*) AS n FROM messages WHERE chat_id = ? AND date >= ?",
+                                (chat_id, since)))["n"]
 
     async def list_saved(self, user_id: int, limit: int = 20) -> list[StoredMessage]:
         rows = await self._all(
@@ -608,16 +767,20 @@ class Database:
         return [_msg(r) for r in rows]
 
     async def users_with_pending(self) -> list[int]:
-        return [r["user_id"] for r in await self._all("SELECT DISTINCT user_id FROM pending")]
+        """У кого есть отложенное и кому его можно отправить (не на паузе, доступ действует)."""
+        return [r["user_id"] for r in await self._all(
+            "SELECT DISTINCT p.user_id FROM pending p JOIN users u ON u.id = p.user_id "
+            "WHERE u.paused = 0 AND (u.access_until = 0 OR u.access_until > ?)", (now(),))]
 
     async def top_sent(self, user_id: int, since: int, limit: int = 5) -> list[tuple[StoredMessage, int, str]]:
-        """Лучшие по оценке AI вакансии, отправленные человеку с момента since."""
+        """Лучшие по оценке AI вакансии, отправленные человеку с момента since (без отмеченных «👎»)."""
         rows = await self._all(
             "SELECT m.*, sc.score, sc.reason FROM sent s "
             "JOIN ai_scores sc ON sc.user_id = s.user_id AND sc.text_hash = s.text_hash "
             "JOIN messages m ON m.chat_id = s.chat_id AND m.message_id = s.message_id "
-            "WHERE s.user_id = ? AND s.sent_at >= ? ORDER BY sc.score DESC, m.date DESC LIMIT ?",
-            (user_id, since, limit))
+            "WHERE s.user_id = ? AND s.sent_at >= ? AND s.text_hash NOT IN "
+            "(SELECT text_hash FROM dislikes d WHERE d.user_id = s.user_id) "
+            "ORDER BY sc.score DESC, m.date DESC LIMIT ?", (user_id, since, limit))
         return [(_msg(r),
                  r["score"], r["reason"]) for r in rows]
 
