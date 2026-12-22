@@ -79,18 +79,17 @@ async def test_digest_top5(db, sender, outbox, fake_ai):
     assert await svc.send_digest(USER)
     await sender.join()
     text = outbox.to(USER)[0].text
-    assert "Топ-5" in text and "8/10" in text and "t.me/jobs_kz/1" in text
+    assert "Лучшее за сутки" in text and "8/10" in text and "t.me/jobs_kz/1" in text
 
 
 async def test_applied_list(db, sender, outbox, service):
     await setup(db)
     await push(service, 5, "SOC аналитик в банк")
     assert await db.toggle_applied(USER, GROUP, 5) is True
-    assert await service.send_applied(USER) == 1
-    await sender.join()
-    assert "Мои отклики" in outbox.items[-1].text and "SOC аналитик в банк" in outbox.items[-1].text
+    text, _ = await service.applied_view(USER)
+    assert "Мои отклики · 1" in text and "SOC аналитик в банк" in text
     assert await db.toggle_applied(USER, GROUP, 5) is False
-    assert await service.send_applied(USER) == 0
+    assert "Пока пусто" in (await service.applied_view(USER))[0]
 
 
 class FakeClient:
@@ -128,14 +127,13 @@ async def test_image_daily_limit(db, ai_service):
     assert await ai_service.read_image(b"x", "") == ""
 
 
-async def test_whats_new_sent_once(db, sender, outbox):
+async def test_whats_new_sent_once(db, sender, service, outbox):
     from jobbot.app import announce_whats_new
     await setup(db)
-    settings = SimpleNamespace(admin_id=USER)
-    await announce_whats_new(db, sender, settings)
-    await announce_whats_new(db, sender, settings)
+    await announce_whats_new(db, service)
+    await announce_whats_new(db, service)
     await sender.join()
     msgs = outbox.to(USER)
-    assert len(msgs) == 1 and "Что нового" in msgs[0].text
-    buttons = [b.text for row in msgs[0].markup.keyboard for b in row]
-    assert "✅ Мои отклики" in buttons and "⚙️ Настройки" in buttons
+    assert len(msgs) == 1 and "Большое обновление" in msgs[0].text and len(msgs[0].text) < 1024
+    assert len([b for row in msgs[0].markup.keyboard for b in row]) == 4
+    assert (await db.get_user(USER)).menu_ver

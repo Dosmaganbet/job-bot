@@ -10,7 +10,7 @@ from jobbot.filters import INCLUDE
 from jobbot.salary import parse_salary, salary_of
 from jobbot.service import Incoming
 
-from .test_bot import ADMIN, FRIEND, Harness
+from .harness import ADMIN, FRIEND, Harness
 
 GROUP = -100555
 
@@ -64,7 +64,7 @@ async def test_followup_flow(ha, ai_service, outbox):
     assert await ai_service.send_followups() == 0                 # второй раз не спрашивает
 
     out = await ha.press(FRIEND, f"f:i:{GROUP}:7")
-    assert any("собеседование" in t for t in out)
+    assert any("Поздравляю" in t for t in out)
     ai_service.clock = lambda: later + 8 * 86400
     assert await ai_service.send_followups() == 1
     await ai_service.sender.join()
@@ -73,9 +73,7 @@ async def test_followup_flow(ha, ai_service, outbox):
     f = await db.funnel(FRIEND)
     assert f["offer"] == 1 and f["total"] == 1
 
-    await ha.say(FRIEND, kb.BTN_APPLIED)
-    await ai_service.sender.join()
-    text = outbox.to(FRIEND)[-1].text
+    text = (await ha.say(FRIEND, kb.BTN_APPLIED))[0]
     assert "1 откл. → 1 ответили → 1 собесед. → 1 офферов" in text and "🎉" in text
 
 
@@ -115,13 +113,12 @@ async def test_min_salary_filter(ha, service, outbox):
 
 async def test_settings_menu_and_salary_input(ha):
     await friend(ha.db)
-    out = await ha.say(FRIEND, kb.BTN_NOTIFY)
-    assert "Настройки" in out[0] and "Итоги недели" in out[0]
     out = await ha.say(FRIEND, kb.OLD_NOTIFY)                     # старая кнопка тоже работает
-    assert "Настройки" in out[0]
+    assert "Настройки" in out[0] and "Итоги недели" in out[0]
     await ha.press(FRIEND, "nt:weekly")
     await ha.press(FRIEND, "nt:remind")
-    await ha.press(FRIEND, "nt:salary")
+    await ha.press(FRIEND, "s:pay")
+    await ha.tap(FRIEND, "Своя сумма")
     out = await ha.say(FRIEND, "двести")
     assert "Не понял" in out[0]
     out = await ha.say(FRIEND, "250к")
@@ -145,13 +142,13 @@ async def test_weekly_report_and_tips(ha, ai_service, outbox, fake_ai):
     assert "Linux · 6" in rep.text and "SIEM · 6" in rep.text and "медиана" in rep.text
     assert "Откликов за неделю: <b>1</b>" in rep.text
     cb = [b.callback_data for row in rep.markup.inline_keyboard for b in row]
-    assert cb == ["wk:top", "cv:tips"]
+    assert cb == ["n:b:l:top:0", "cv:tips"]
 
     out = await ha.press(FRIEND, "cv:tips")
     assert any("Чего не хватает" in t and "SIEM" in t and "Студент, знаю Linux." in t for t in out)
     assert fake_ai.tips_args[1] == 6
-    out = await ha.press(FRIEND, "wk:top")
-    assert any("Лучшие вакансии недели" in t and "вы откликнулись" in t for t in out)
+    out = await ha.press(FRIEND, "n:b:l:top:0")
+    assert "Лучшие вакансии" in out[-1] and out[-1].count("✅") == 1      # отклик отмечен
 
 
 async def test_weekly_skips_empty_users(ha, ai_service):
@@ -176,11 +173,11 @@ async def test_interview_prep_button(ha, ai_service):
     await friend(ha.db)
     await push(ai_service, 5, "SOC аналитик, писать @hr")
     out = await ha.press(FRIEND, f"v:p:{GROUP}:5")
-    assert any("Коротко о себе" in t for t in out)               # сначала «о себе»
+    assert any("Пара слов о вас" in t for t in out)               # сначала «о себе»
     out = await ha.say(FRIEND, "Студент AITU, знаю Linux и сети")
     assert any("Подготовка к собеседованию" in t and "Tell me about yourself" in t for t in out)
     out = await ha.press(FRIEND, f"v:p:{GROUP}:5")
-    assert any("Что спросить у работодателя" in t for t in out)
+    assert any("Что спросить у них" in t for t in out)
 
 
 # ---------- новые группы ----------
@@ -201,7 +198,7 @@ async def test_candidates_suggest_and_join(ha):
     assert (await db.get_candidate("it_jobs_kz"))["status"] == "hidden"
     out = await ha.press(ADMIN, "cand:j:kz_devops")
     assert ha.reader.joined == "kz_devops"
-    assert any("добавлена" in t for t in out)
+    assert "добавил" in ha.toast
     assert -100777 in {s.chat_id for s in await db.list_sources()}
 
 
@@ -252,7 +249,7 @@ async def test_feed_items_delivered_with_site_link(db, service, outbox):
     texts = [i for i in outbox.to(FRIEND)]
     assert n == 1 and len(texts) == 1                           # «только США» и старое не прислали
     item = texts[0]
-    assert "🌐 We Work Remotely" in item.text and "вакансия на сайте" in item.text
+    assert "🌐 We Work Remotely" in item.text
     assert item.link == "https://weworkremotely.com/remote-jobs/acme-1"
     assert "Junior Security Engineer" in item.text and "🏢 Acme" in item.text
     feed = (await db.list_feeds())[0]

@@ -4,27 +4,42 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import re
 import sqlite3
 import time
+from html import unescape
 
-from aiogram import Bot, Dispatcher
+from aiogram import Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
-from aiogram.exceptions import TelegramNetworkError, TelegramUnauthorizedError
+from aiogram.exceptions import (
+    TelegramBadRequest,
+    TelegramForbiddenError,
+    TelegramNetworkError,
+    TelegramUnauthorizedError,
+)
 from aiogram.fsm.storage.memory import MemoryStorage
-from aiogram.types import BotCommand, BotCommandScopeChat, BotCommandScopeDefault, LinkPreviewOptions
+from aiogram.types import (
+    BotCommand,
+    BotCommandScopeChat,
+    BotCommandScopeDefault,
+    ErrorEvent,
+    FSInputFile,
+    LinkPreviewOptions,
+)
 
 from .ai import SmartAI, build_llm
-from .bot import admin, user
-from .bot.common import UserMiddleware
-from .bot.keyboards import link_button, main_menu
+from .bot import admin, feed, newyear, pay, search, user
+from .bot.common import ASSETS, NEWYEAR, WELCOME, UserMiddleware
+from .bot.keyboards import link_button, main_menu, menu_version, without_links
 from .config import Settings
 from .db import Database, now
 from .feeds import feeds_loop, seed_feeds
 from .maintenance import Liveness, backup_loop, healthcheck_loop
 from .reader import Reader, UnavailableReader
 from .sender import Outgoing, Sender
-from .service import VacancyService
+from .service import DELIVERY_HOURS, VacancyService
+from .theme import EFFECT_PARTY
 
 log = logging.getLogger(__name__)
 
@@ -34,14 +49,64 @@ CLEANUP_EVERY = 6 * 3600
 
 def build_dispatcher(**deps) -> Dispatcher:
     dp = Dispatcher(storage=MemoryStorage(), **deps)
+    dp.message.filter(F.chat.type == "private")          # в группах бот молчит
     dp.message.outer_middleware(UserMiddleware())
     dp.callback_query.outer_middleware(UserMiddleware())
-    # Порядок важен: сначала админ, потом вход по коду, потом обычные пользователи
-    routers = (admin.router, user.gate, user.router)
+    dp.errors.register(on_error)
+    # Порядок важен: админ, оплата, вход по коду, «доступ закончился», потом экраны; user — последний,
+    # в нём обработчик «любой текст — это описание поиска»
+    routers = (admin.router, pay.router, user.gate, pay.expired, newyear.router, search.router, feed.router,
+               user.router)
     for r in routers:
         r._parent_router = None  # позволяет собрать диспетчер повторно (нужно для автотестов)
     dp.include_routers(*routers)
     return dp
+
+
+async def on_error(event: ErrorEvent) -> bool:
+    """Непредвиденная ошибка в обработчике: пишем в лог, человеку — понятный ответ вместо тишины."""
+    e, update = event.exception, event.update
+    if isinstance(e, TelegramForbiddenError):            # заблокировал бота, пока мы отвечали
+        return True
+    if isinstance(e, TelegramNetworkError):
+        log.warning("Нет связи с Telegram: %s", e)
+        return True
+    log.error("Ошибка в обработчике", exc_info=e)
+    with contextlib.suppress(Exception):
+        if update.callback_query:
+            await update.callback_query.answer("Что-то пошло не так 😕 Попробуйте ещё раз.", show_alert=True)
+        elif update.message:
+            await update.message.answer("Что-то пошло не так 😕 Попробуйте ещё раз или откройте /menu.")
+    return True
+
+
+async def send_item(bot: Bot, item: Outgoing) -> None:
+    """Отправляет сообщение из очереди. Мелкая ошибка в оформлении не должна стоить человеку вакансии:
+    не прошли картинка, ссылка в кнопке или разметка — отправляем проще."""
+    markup = item.markup or (link_button("🔗 Открыть оригинал", item.link) if item.link else None)
+    if item.photo or item.effect:
+        try:
+            if item.photo:
+                await bot.send_photo(item.chat_id, item.photo, caption=item.text, reply_markup=markup,
+                                     message_effect_id=item.effect)
+            else:
+                await bot.send_message(item.chat_id, item.text, reply_markup=markup, message_effect_id=item.effect)
+            return
+        except (TelegramBadRequest, FileNotFoundError) as e:
+            log.info("Картинка или эффект не отправились (%s) — отправляю без них", e)
+    try:
+        await bot.send_message(item.chat_id, item.text, reply_markup=markup)
+    except TelegramBadRequest as e:
+        why = str(e).lower()
+        if "button" in why:
+            log.warning("Telegram не принял ссылку в кнопке (%s) — отправляю без неё", e)
+            await bot.send_message(item.chat_id, item.text, reply_markup=without_links(markup))
+        elif "parse" in why or "too long" in why:
+            log.warning("Telegram не принял разметку (%s) — отправляю простым текстом", e)
+            plain = unescape(re.sub(r"<[^>]+>", "", item.text))[:4000]
+            await bot.send_message(item.chat_id, plain, reply_markup=markup, parse_mode=None)
+        else:
+            raise
 
 
 async def heartbeat(db: Database, started_at: int, live: Liveness | None = None) -> None:
@@ -67,50 +132,72 @@ async def cleanup(db: Database, days: int) -> None:
 
 
 async def morning_tick(db: Database, service: VacancyService, settings: Settings) -> None:
-    """Раз в минуту: (1) после тихих часов — отложенные вакансии; (2) в DIGEST_HOUR — топ-5 за сутки;
-    (3) днём — «Ответили?» по откликам; (4) в воскресенье вечером — итоги недели."""
+    """Раз в минуту: отложенное за ночь и подборки, утренний топ-5, «Ответили?», итоги недели,
+    срок доступа, поздравление с Новым годом."""
     day, hour = service.local_day(), service.local_hour()
-    if not service.is_quiet_now() and await db.kv_get("flush_day") != day:
-        await db.kv_set("flush_day", day)
-        n = await service.flush_pending()
-        if n:
-            log.info("Утренняя пачка: отправлено %s вакансий", n)
+    n = await service.flush_pending()
+    if n:
+        log.info("Отложенное и подборки: отправлено %s вакансий", n)
     if hour >= settings.digest_hour and await db.kv_get("digest_day") != day:
-        await db.kv_set("digest_day", day)
-        for u in (await db.active_users()).values():
-            if u.digest and u.profile:
-                await service.send_digest(u.id)
+        await send_digests(db, service, day)
     await service.send_followups()
+    await service.access_tick()
+    await newyear.greet_new_year(db, service)
     weekday = time.gmtime(service.clock() + service.tz_offset * 3600).tm_wday
     if weekday == 6 and hour >= settings.weekly_hour and await db.kv_get("weekly_day") != day:
         await db.kv_set("weekly_day", day)
         for u in (await db.active_users()).values():
             if u.weekly:
-                with contextlib.suppress(Exception):
+                try:
                     await service.send_weekly(u.id)
+                except Exception:
+                    log.exception("Итоги недели для %s не собрались", u.id)
 
 
-WHATS_NEW_KEY = "whats_new_v3"
-WHATS_NEW = ("🆕 <b>Что нового в боте</b>\n\n"
-             "<b>Под каждой вакансией:</b>\n"
-             "🎤 <b>Интервью</b> — подготовка к собеседованию: 5 вероятных вопросов и ответы на простом английском\n"
-             "🇬🇧 <b>English</b> — черновик отклика на английском\n"
-             "✅ <b>Откликнулся</b> — через 6 дней спрошу «Ответили?» и посчитаю воронку в «✅ Мои отклики»\n\n"
-             "<b>Сам по себе:</b>\n"
-             "🖼 читаю вакансии-картинки · 🌐 вакансии с сайтов удалённой работы\n"
-             "🌙 ночью не бужу — утром всё пачкой · 🏆 топ-5 за сутки в 09:00\n"
-             "📊 итоги недели по воскресеньям: что чаще просят, медиана зарплат\n"
-             "🧩 «Чего мне не хватает» — сравню «О себе» с вакансиями (в «🧠 Мой профиль»)\n\n"
-             "💰 Фильтр «зарплата не ниже» и всё остальное — в «⚙️ Настройки».")
+async def send_digests(db: Database, service: VacancyService, day: str) -> None:
+    """Топ-5 за сутки. У кого ещё тихие часы — получит, когда они закончатся."""
+    waiting = False
+    for u in (await db.active_users()).values():
+        if not (u.digest and u.profile) or u.delivery in DELIVERY_HOURS or await db.kv_get(f"digest:{u.id}") == day:
+            continue
+        if u.quiet and service.is_quiet_now(u):
+            waiting = True
+            continue
+        await db.kv_set(f"digest:{u.id}", day)
+        await service.send_digest(u.id)
+    if not waiting:
+        await db.kv_set("digest_day", day)
 
 
-async def announce_whats_new(db: Database, sender: Sender, settings: Settings) -> None:
-    """Один раз после обновления рассказывает всем, что появилось нового."""
+WHATS_NEW_KEY = "whats_new_v4"
+
+
+def whats_new(voice: bool, ny: bool) -> str:
+    """Подпись к картинке: не длиннее 1024 знаков."""
+    say = "напишите или наговорите" if voice else "напишите"
+    return ("✨ <b>Большое обновление</b>\n\n"
+            f"🎯 <b>Поиск одним сообщением.</b> Просто {say}, какую работу ищете, — остальное настрою сам. "
+            "Или выберите профессию и город кнопками.\n"
+            "🔎 <b>Вакансии лентой.</b> Главное — сверху, полный текст — по нажатию, листать можно пальцем.\n"
+            "✉️ <b>Отклик в два нажатия.</b> AI пишет текст, кнопка открывает чат, и текст уже там.\n"
+            "👎 <b>Учусь на ответах.</b> Скажите, что не так, — таких станет меньше.\n"
+            "🔔 <b>Как удобно вам.</b> Сразу или подборкой, и свои часы тишины.\n" +
+            ("🎄 <b>Новогодний режим.</b> Подарок дня, предсказание и итоги года. Выключить можно в «⚙️ Настройки».\n"
+             if ny else "") +
+            "\nВаш поиск, избранное и отклики на месте. Меню — внизу 👇")
+
+
+async def announce_whats_new(db: Database, service: VacancyService) -> None:
+    """Один раз после обновления рассказывает всем, что появилось нового, и меняет кнопки внизу."""
     if await db.kv_get(WHATS_NEW_KEY):
         return
     await db.kv_set(WHATS_NEW_KEY, "1")
+    voice = service.ai_on and service.ai.has_voice()
     for u in (await db.active_users()).values():
-        sender.put(Outgoing(u.id, WHATS_NEW, markup=main_menu(False, u.id == settings.admin_id)))
+        theme = service.theme_for(u)
+        await db.update_user(u.id, menu_ver=menu_version(theme))
+        service.sender.put(Outgoing(u.id, whats_new(voice, theme.ny), markup=main_menu(theme), effect=EFFECT_PARTY,
+                                    photo=FSInputFile(ASSETS / (NEWYEAR if theme.ny else WELCOME))))
 
 
 async def morning_loop(db: Database, service: VacancyService, settings: Settings) -> None:
@@ -124,26 +211,31 @@ async def morning_loop(db: Database, service: VacancyService, settings: Settings
         await asyncio.sleep(60)
 
 
+DESCRIPTION = ("Нахожу работу за вас. Круглосуточно читаю Telegram-группы и сайты с вакансиями и присылаю только то, "
+               "что подходит вам: без повторов, спама и мошенников.\n\nПишу отклики и готовлю к собеседованиям.")
+SHORT_DESCRIPTION = "Вакансии под вас — сразу, как они выходят."
+
+
 async def set_commands(bot: Bot, admin_id: int) -> None:
-    base = [BotCommand(command="start", description="Начать / меню"),
-            BotCommand(command="profile", description="Мой профиль"),
-            BotCommand(command="settings", description="Настройки"),
-            BotCommand(command="help", description="Помощь")]
+    base = [BotCommand(command="menu", description="🏠 Главное меню"),
+            BotCommand(command="jobs", description="🔎 Вакансии"),
+            BotCommand(command="search", description="🎯 Мой поиск"),
+            BotCommand(command="applied", description="✅ Мои отклики"),
+            BotCommand(command="settings", description="⚙️ Настройки"),
+            BotCommand(command="help", description="❓ Помощь")]
     await bot.set_my_commands(base, scope=BotCommandScopeDefault())
     if admin_id:
-        with contextlib.suppress(Exception):  # если админ ещё не писал боту — не страшно
+        with contextlib.suppress(TelegramBadRequest):  # если админ ещё не писал боту — не страшно
             await bot.set_my_commands(base + [
-                BotCommand(command="admin", description="Админка"),
-                BotCommand(command="groups", description="Группы-источники"),
-                BotCommand(command="mygroups", description="Выбрать из моих групп"),
-                BotCommand(command="addgroup", description="Добавить группу по ссылке"),
-                BotCommand(command="suggest", description="Новые группы с вакансиями"),
-                BotCommand(command="feeds", description="Сайты с вакансиями"),
-                BotCommand(command="invite", description="Создать приглашение"),
-                BotCommand(command="users", description="Пользователи"),
-                BotCommand(command="stats", description="Статистика"),
-                BotCommand(command="backup", description="Копия базы"),
+                BotCommand(command="admin", description="🛠 Управление ботом"),
+                BotCommand(command="invite", description="🎟 Новое приглашение"),
+                BotCommand(command="stats", description="📊 Статистика"),
             ], scope=BotCommandScopeChat(chat_id=admin_id))
+    # описание бота до нажатия Start: заполняем, только если владелец не написал своё в @BotFather
+    if not (await bot.get_my_description()).description:
+        await bot.set_my_description(DESCRIPTION)
+    if not (await bot.get_my_short_description()).short_description:
+        await bot.set_my_short_description(SHORT_DESCRIPTION)
 
 
 async def run(settings: Settings) -> None:
@@ -153,17 +245,15 @@ async def run(settings: Settings) -> None:
         parse_mode=ParseMode.HTML, link_preview=LinkPreviewOptions(is_disabled=True)))
 
     async def send(item: Outgoing) -> None:
-        markup = item.markup or (link_button("🔗 Открыть оригинал", item.link) if item.link else None)
-        await bot.send_message(item.chat_id, item.text, reply_markup=markup)
+        await send_item(bot, item)
 
-    async def on_blocked(uid: int) -> None:
-        await db.set_paused(uid, True)
+    async def on_blocked(uid: int) -> None:      # вернётся в бота — поиск включится сам (UserMiddleware)
+        await db.update_user(uid, blocked=True, paused=True)
 
     sender = Sender(send, on_blocked)
     problems: dict[str, float] = {}
 
     def ai_problem(text: str) -> None:   # не чаще раза в 6 часов на одну проблему
-        import time
         if time.monotonic() - problems.get(text, -1e9) > 6 * 3600:
             problems[text] = time.monotonic()
             service.notify_admin(text)
@@ -173,6 +263,7 @@ async def run(settings: Settings) -> None:
                              ai=ai, ai_min_score=settings.ai_min_score, tz_offset=settings.tz_offset,
                              quiet_start=settings.quiet_start, quiet_end=settings.quiet_end)
     service.ocr_daily_limit = settings.ocr_daily_limit
+    await service.load_options()
     if ai:
         log.info("AI включён: %s", ", ".join(p.name for p in ai.llm.providers))
     else:
@@ -205,8 +296,8 @@ async def run(settings: Settings) -> None:
     log.info("Бот @%s запущен", me.username)
     try:
         await set_commands(bot, settings.admin_id)
-    except TelegramNetworkError:
-        log.warning("Не удалось обновить список команд бота — не страшно")
+    except (TelegramNetworkError, TelegramBadRequest) as e:
+        log.warning("Не удалось обновить список команд бота — не страшно: %s", e)
 
     live = Liveness()
     tasks = [
@@ -224,7 +315,7 @@ async def run(settings: Settings) -> None:
         await seed_feeds(db)
     sender.put(Outgoing(settings.admin_id, "✅ Бот запущен"))
     try:
-        await announce_whats_new(db, sender, settings)
+        await announce_whats_new(db, service)
     except Exception:
         log.exception("Не удалось разослать «Что нового»")
     try:
@@ -245,6 +336,9 @@ async def run(settings: Settings) -> None:
             t.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         await reader.stop()
+        left = await sender.give_back()          # не успели отправить — придёт после запуска
+        if left:
+            log.info("Не успел отправить вакансий: %s — отправлю после запуска", left)
         await bot.session.close()
         await db.close()
         log.info("Бот остановлен")

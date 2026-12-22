@@ -34,11 +34,12 @@ async def test_ai_lines_and_buttons(db, ai_service, outbox):
     await push(ai_service, GROUP_A, 1, "Junior SOC аналитик в Астане, писать @hr")
     for uid in (KW_USER, AI_USER):
         item = outbox.to(uid)[0]
-        assert "🤖 Суть:" in item.text and "🏷 junior · Астана" in item.text and "✉️ Отклик: @hr" in item.text
+        assert "Суть: Junior" in item.text and "📍 Астана" in item.text and "junior · Linux" in item.text
+        assert "✉️ @hr" in item.text
         buttons = [b.callback_data for row in item.markup.inline_keyboard for b in row if b.callback_data]
-        assert buttons == [f"v:d:{GROUP_A}:1", f"v:e:{GROUP_A}:1", f"v:p:{GROUP_A}:1", f"v:a:{GROUP_A}:1", f"v:s:{GROUP_A}:1", f"v:n:{GROUP_A}:1"]
-    assert "🎯 Подходит на 8/10" in outbox.to(AI_USER)[0].text
-    assert "🎯" not in outbox.to(KW_USER)[0].text
+        assert buttons == [f"v:{x}:{GROUP_A}:1" for x in "dpasn"]
+    assert "<b>8 из 10</b>" in outbox.to(AI_USER)[0].text
+    assert "из 10" not in outbox.to(KW_USER)[0].text
 
 
 async def test_low_score_and_non_vacancy_filtered_only_for_profile_users(db, ai_service, outbox, fake_ai):
@@ -64,7 +65,7 @@ async def test_ai_down_falls_back_to_keywords(db, ai_service, outbox, fake_ai):
     fake_ai.down = True
     await push(ai_service, GROUP_A, 1, "SOC аналитик")
     assert len(outbox.to(KW_USER)) == 1 and len(outbox.to(AI_USER)) == 1
-    assert "🤖" not in outbox.to(AI_USER)[0].text
+    assert "из 10" not in outbox.to(AI_USER)[0].text
 
 
 async def test_analysis_is_cached(db, ai_service, fake_ai):
@@ -169,11 +170,15 @@ async def test_recent_uses_batch_scores(db, ai_service, outbox, fake_ai):
     for i in range(1, 13):
         text = f"SOC вакансия номер {i}" + (" бухгалтер" if i % 4 == 0 else "")
         await ai_service.ingest(Incoming(GROUP_A, i, now() - 3600 + i, text))
-    n = await ai_service.recent_for_user(AI_USER)
-    await ai_service.sender.join()
+    feed = await ai_service.feed(AI_USER)
     assert fake_ai.batch_calls == 2                        # 12 вакансий — 2 запроса, а не 12
-    assert n == 9                                          # 3 «бухгалтера» отсеяны
-    assert all("бухгалтер" not in i.text for i in outbox.to(AI_USER))
+    assert len(feed.items) == 9                            # 3 «бухгалтера» отсеяны
+    assert all("бухгалтер" not in i.brief.title for i in feed.items)
+    await ai_service.feed(AI_USER)
+    assert fake_ai.batch_calls == 2                        # второй раз — из памяти
+    await ai_service.feed(AI_USER, fresh=True)
+    assert fake_ai.batch_calls == 2                        # всё уже оценено — AI больше не спрашиваем
+    assert outbox.to(AI_USER) == []
 
 
 async def test_score_shown_even_if_analysis_fails(db, ai_service, outbox, fake_ai):

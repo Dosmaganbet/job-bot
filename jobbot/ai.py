@@ -25,6 +25,8 @@ from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable
 
 VISION_PROVIDERS = {"gemini"}   # сервисы, которые умеют читать картинки
+VOICE_PROVIDERS = {"groq"}      # ... и распознавать речь (Whisper)
+VOICE_MODELS = ["whisper-large-v3-turbo", "whisper-large-v3"]
 log = logging.getLogger(__name__)
 
 GROQ_URL = "https://api.groq.com/openai/v1"
@@ -88,6 +90,19 @@ async def aiohttp_transport(method: str, url: str, headers: dict, payload: dict 
             return r.status, await r.text(), dict(r.headers)
 
 
+async def aiohttp_upload(url: str, api_key: str, model: str, audio: bytes, filename: str) -> tuple[int, str]:
+    """Отправляет голосовое на распознавание (multipart/form-data)."""
+    import aiohttp
+    form = aiohttp.FormData()
+    form.add_field("file", audio, filename=filename, content_type="audio/ogg")
+    form.add_field("model", model)
+    form.add_field("response_format", "json")
+    form.add_field("temperature", "0")
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=40)) as s:
+        async with s.post(url, headers={"Authorization": f"Bearer {api_key}"}, data=form) as r:
+            return r.status, await r.text()
+
+
 def pick_model(available: list[str], preferred: list[str], bad: set[str], provider: str) -> str:
     ids = [a.removeprefix("models/") for a in available]
     for p in preferred:
@@ -106,7 +121,8 @@ class LLM:
     """Отправляет запрос в первый доступный сервис и возвращает текст ответа."""
 
     def __init__(self, providers: list[Provider], transport: Transport | None = None,
-                 on_problem: Callable[[str], None] | None = None):
+                 on_problem: Callable[[str], None] | None = None, upload=None):
+        self.upload = upload or aiohttp_upload
         self.providers = providers
         self.transport = transport or aiohttp_transport
         self.on_problem = on_problem
@@ -165,6 +181,25 @@ class LLM:
 
     def has_vision(self) -> bool:
         return any(p.name in VISION_PROVIDERS for p in self.providers)
+
+    def has_voice(self) -> bool:
+        return any(p.name in VOICE_PROVIDERS for p in self.providers)
+
+    async def transcribe(self, audio: bytes, filename: str = "voice.ogg") -> str:
+        """Голосовое сообщение → текст. Лимиты у распознавания свои, поэтому сервис на паузу не ставим."""
+        for p in self.providers:
+            if p.name not in VOICE_PROVIDERS:
+                continue
+            for model in VOICE_MODELS:
+                try:
+                    status, body = await self.upload(f"{p.base_url}/audio/transcriptions", p.api_key, model,
+                                                     audio, filename)
+                    if status == 200:
+                        return str(json.loads(body).get("text") or "").strip()
+                    log.warning("AI %s: голос не распознан, ответ %s: %s", p.name, status, body[:200])
+                except Exception as e:
+                    log.warning("AI %s: голос не распознан (%s)", p.name, type(e).__name__)
+        raise AIUnavailable("распознавание речи сейчас недоступно")
 
     async def complete(self, system: str, user: str, max_tokens: int = 1200, json_mode: bool = True,
                        images: list[bytes] | None = None) -> str:
@@ -454,6 +489,12 @@ class SmartAI:
     def status(self) -> str:
         return self.llm.status()
 
+    def has_voice(self) -> bool:
+        return self.llm.has_voice()
+
+    async def transcribe(self, audio: bytes) -> str:
+        return await self.llm.transcribe(audio)
+
     async def analyze(self, text: str, profiles: dict[int, ProfileCtx]) -> Analysis:
         parts = [f"СООБЩЕНИЕ:\n{text[:MAX_VACANCY_CHARS]}"]
         if profiles:
@@ -579,7 +620,7 @@ class SmartAI:
         text = re.sub(r"^```\w*|```$", "", text.strip()).strip()
         return text[:4000]
 
-    async def draft_reply(self, vacancy: str, about: str, name: str, lang: str = "auto") -> str:
+    async def draft_reply(self, vacancy: str, about: str, name: str, lang: str = "auto", again: bool = False) -> str:
         language = ("Язык — английский (даже если вакансия на другом языке), простой и понятный, уровень B1."
                     if lang == "en" else "Язык — как в вакансии (русский, казахский или английский).")
         system = """Напиши короткий отклик на вакансию от лица соискателя — его отправят работодателю в Telegram.
@@ -591,6 +632,8 @@ class SmartAI:
 В конце — готовность созвониться и, если уместно, что резюме пришлёт. Без подписи «С уважением» и без
 квадратных скобок-заглушек. Ответь только текстом отклика."""
         user = f"ВАКАНСИЯ:\n{vacancy[:MAX_VACANCY_CHARS]}\n\nО СЕБЕ ({name}):\n{about[:1200]}"
+        if again:
+            user += "\n\nПрошлый вариант не понравился: начни по-другому и напиши короче."
         text = await self.llm.complete(system, user, max_tokens=1500, json_mode=False)
         text = re.sub(r"^```\w*|```$", "", text.strip()).strip()
         if not text:

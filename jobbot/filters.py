@@ -68,6 +68,17 @@ class Part:
         return False
 
 
+    def regex(self) -> str:
+        """То же правило, что hits(), но регулярным выражением: для быстрой проверки всей вакансии сразу."""
+        if self.prefix:
+            return re.escape(self.text) + r"\S*"
+        if self.latin:
+            return re.escape(self.text) + "(?:s|es)?"
+        if self.auto:
+            return rf"(?:{re.escape(self.auto)}\S{{0,{MAX_SUFFIX}}}|{re.escape(self.text)})"
+        return re.escape(self.text)
+
+
 def _make_part(text: str, star: bool, exact: bool) -> Part:
     if star or exact:
         return Part(text, star)
@@ -144,17 +155,40 @@ def clean_words(text: str) -> tuple[list[str], list[str]]:
     return good, bad
 
 
+def text_line(tokens: list[Token]) -> str:
+    """Слова текста через пробел — по такой строке быстро ищут регулярные выражения."""
+    return " " + " ".join(t.norm for t in tokens) + " "
+
+
+def any_of(keywords: list[Keyword]) -> re.Pattern | None:
+    if not keywords:
+        return None
+    return re.compile(" (?:" + "|".join(" ".join(p.regex() for p in k.parts) for k in keywords) + ") ")
+
+
 @dataclass
 class UserFilter:
     include: list[str] = field(default_factory=list)
     exclude: list[str] = field(default_factory=list)
     required: list[str] = field(default_factory=list)
+    cities: list[str] = field(default_factory=list)     # «📍 Где»: id городов из presets.CITIES
 
     def __post_init__(self) -> None:
         self._compiled = {
             kind: [k for k in (Keyword.parse(w) for w in getattr(self, kind)) if k]
             for kind in KINDS
         }
+        self._regex = {kind: any_of(self._compiled[kind]) for kind in KINDS}
+
+    def quick(self, line: str) -> bool:
+        """Подходит ли вакансия по словам — без подсветки, но в десятки раз быстрее match().
+        line — результат text_line(). Города здесь не проверяются."""
+        inc, exc, req = self._regex[INCLUDE], self._regex[EXCLUDE], self._regex[REQUIRED]
+        if inc is None or not inc.search(line):
+            return False
+        if exc is not None and exc.search(line):
+            return False
+        return req is None or bool(req.search(line))
 
     def is_empty(self) -> bool:
         return not self._compiled[INCLUDE]
@@ -169,6 +203,7 @@ class MatchResult:
 
 
 def match(text: str, flt: UserFilter, tokens: list[Token] | None = None) -> MatchResult:
+    """Полная проверка по словам: что нашлось и где это выделить в тексте."""
     if tokens is None:
         tokens = tokenize(text)
     if flt.is_empty() or not tokens:
