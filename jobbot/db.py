@@ -228,6 +228,11 @@ MIGRATIONS = {
         "remind_at": "INTEGER NOT NULL DEFAULT 0",   # когда спросить «Ответили?» (0 — не спрашивать)
         "updated_at": "INTEGER NOT NULL DEFAULT 0",
     },
+    "outreach": {
+        # когда настоящая отправка оборвалась и осталось неясно, дошла ли она. Не стирается, даже если владелец
+        # ответил «не ушёл»: он мог ошибиться, а писать человеку второй раз нельзя
+        "maybe_at": "INTEGER NOT NULL DEFAULT 0",
+    },
 }
 
 FEED_BASE = -9_000_000_000_000   # «chat_id» сайтов: FEED_BASE - id (не пересекается с Telegram)
@@ -339,6 +344,7 @@ class Application:
     created_at: int
     updated_at: int
     sent_at: int
+    maybe_at: int = 0
 
 
 APPLICATION_FIELDS = tuple(f.name for f in fields(Application))
@@ -871,17 +877,20 @@ class Database:
 
     async def count_attempts(self, user_id: int, since: int, test: bool, mode: str = "") -> int:
         """Сколько откликов ушло (или, возможно, ушло) с момента since. Настоящие считаются всегда,
-        тестовые — только в тестовом режиме."""
+        тестовые — только в тестовом режиме. Если точно не ушёл, sent_at равен 0 и попытка не считается."""
         return (await self._one(
-            "SELECT COUNT(*) AS n FROM outreach WHERE user_id = ? AND status IN ('sent', 'sending') AND sent_at >= ? "
+            "SELECT COUNT(*) AS n FROM outreach WHERE user_id = ? AND sent_at > 0 AND sent_at >= ? "
             "AND test <= ? AND (? = '' OR mode = ?)", (user_id, since, int(test), mode, mode)))["n"]
 
-    async def was_contacted(self, user_id: int, contact: str, peer_id: int, since: int, test: bool) -> bool:
-        """Писали ли этому человеку с момента since: по @имени или по его ID."""
+    async def was_contacted(self, user_id: int, contact: str, peer_id: int, since: int, test: bool,
+                            skip_id: int = 0) -> bool:
+        """Писали ли (или, возможно, писали) этому человеку с момента since: по @имени или по его ID.
+        skip_id — сам этот отклик: повтор после обрыва связи идёт с тем же random_id."""
         return bool(await self._one(
-            "SELECT 1 FROM outreach WHERE user_id = ? AND status IN ('sent', 'sending') AND sent_at >= ? AND test <= ? "
-            "AND kind = 'telegram' AND (contact = ? OR (? != 0 AND peer_id = ?)) LIMIT 1",
-            (user_id, since, int(test), contact.lower(), peer_id, peer_id)))
+            "SELECT 1 FROM outreach WHERE user_id = ? AND id != ? AND kind = 'telegram' "
+            "AND ((status IN ('sent', 'sending') AND sent_at >= ? AND test <= ?) OR (maybe_at > 0 AND maybe_at >= ?)) "
+            "AND (contact = ? OR (? != 0 AND peer_id = ?)) LIMIT 1",
+            (user_id, skip_id, since, int(test), since, contact.lower(), peer_id, peer_id)))
 
     async def applied_messages(self, user_id: int, since: int = 0) -> list[StoredMessage]:
         """Вакансии с отметкой «Откликнулся» с момента since."""
@@ -1040,6 +1049,8 @@ class Database:
         await self._exec("DELETE FROM invites WHERE used_by IS NOT NULL AND used_at < ?", (cutoff,))
         await self._exec("DELETE FROM candidates WHERE status = 'new' AND last_seen < ?", (now() - 90 * 86400,))
         # отправленные отклики храним год (нужны, чтобы не писать одному человеку дважды), неясные — пока не решены
-        await self._exec("DELETE FROM outreach WHERE status IN ('draft', 'error', 'cancelled') AND updated_at < ?", (cutoff,))
-        await self._exec("DELETE FROM outreach WHERE status = 'sent' AND sent_at < ?", (now() - 365 * 86400,))
+        await self._exec("DELETE FROM outreach WHERE status IN ('draft', 'error', 'cancelled') AND maybe_at = 0 "
+                         "AND updated_at < ?", (cutoff,))
+        await self._exec("DELETE FROM outreach WHERE status NOT IN ('approved', 'sending') AND updated_at < ?",
+                         (now() - 365 * 86400,))
         return cur.rowcount

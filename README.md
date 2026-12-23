@@ -45,7 +45,7 @@ Rendered from the bot's real messages with sample data (company names are made u
 | Storage | SQLite (aiosqlite, WAL) |
 | Deploy | Docker Compose on Oracle Cloud VM, one-click update from Windows |
 | Monitoring | healthchecks.io heartbeat, admin alerts in Telegram |
-| Tests | pytest, 270+ tests, including a robot that presses every button; Telegram not needed |
+| Tests | pytest, 290+ tests, including a robot that presses every button; Telegram not needed |
 
 ## How it works
 

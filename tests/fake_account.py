@@ -30,7 +30,9 @@ class FakeAccount:
         self.sent: list[SentByMe] = []
         self.fail: list[Exception] = []           # чем ответит Telegram на следующие отправки
         self.check_fail: list[Exception] = []     # ... и на следующие проверки @имени
+        self.fail_after: list[Exception] = []     # ошибки уже ПОСЛЕ доставки
         self.on_send = None                       # вызвать перед самой отправкой
+        self.on_delivered = None                  # ... и сразу после доставки
         self.hold: asyncio.Event | None = None    # «зависшая» отправка
         self.checks = 0
         self._ids = set()
@@ -75,3 +77,7 @@ class FakeAccount:
             to = next(n for n, p in self.people.items() if p.id == request.peer.user_id)
         self.sent.append(SentByMe(to, request.message, request.media.attributes[0].file_name, request.media.file.name,
                                   request.random_id))
+        if self.on_delivered:
+            await self.on_delivered(self.sent[-1])
+        if self.fail_after:                       # сообщение дошло, но ответ Telegram до бота — нет
+            raise self.fail_after.pop(0)

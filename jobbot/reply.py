@@ -65,6 +65,11 @@ def _digits(text: str) -> str:
     return re.sub(r"\D", "", text)
 
 
+def sentences(text: str) -> int:
+    """Сколько в тексте предложений."""
+    return len(re.findall(r"[^.!?…\n]*\w[^.!?…\n]*(?:[.!?…]+(?=\s|$)|\n|$)", text))
+
+
 def problem(text: str, about: str, vacancy: str, lang: str = "ru") -> str:
     """Что не так с текстом, который написал AI. Пусто — всё в порядке."""
     low, known = text.lower(), about.lower()

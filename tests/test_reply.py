@@ -40,6 +40,22 @@ def test_language(text, lang):
     assert reply.language(text) == lang
 
 
+def test_sentences():
+    assert reply.sentences("Здравствуйте! Учусь на 3 курсе. Знаю Linux, node.js и сети… Готов созвониться?") == 4
+
+
+async def test_too_long_text_is_rewritten_once(w):  # noqa: F811
+    await w.vacancy("hr_kaspi")
+    long, short = "Здравствуйте! " + "Знаю Linux и сети. " * 9, "Здравствуйте! Знаю Linux и сети. Готов созвониться завтра."
+    w.ai.reply = [long, short]
+    await w.o.build_pack()
+    assert (await w.o.drafts())[0].text.startswith(short)
+    await w.vacancy("hr_halyk")
+    w.ai.reply = [long, "Короче не вышло [имя]"]                             # второй раз хуже — берём первый, он верный
+    await w.o.build_pack()
+    assert len(await w.o.drafts()) == 2
+
+
 def test_text_always_fits_caption():
     for text in ("Обычное предложение про опыт. " * 100, "а" * 5000, "😀" * 2000, "слово " * 900):
         for lang in ("ru", "kk", "en"):

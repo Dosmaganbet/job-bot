@@ -88,9 +88,9 @@ class World:
         await self.o.build_pack()
         return await self.o.drafts()
 
-    async def status(self, i=0):
-        rows = await self.db.applications(ADMIN, "draft", "approved", "sending", "sent", "error", "cancelled")
-        return rows[i].status
+    async def send_all(self):
+        """«🚀 Отправить все» под свежим списком."""
+        return await self.h.press(ADMIN, f"otk:all:{self.o.stamp(await self.o.shown())}:{self.o.mode}")
 
 
 @pytest.fixture
@@ -220,8 +220,9 @@ async def test_test_mode_is_default_and_sends_only_to_me(w):
 async def test_old_test_button_never_sends_for_real(w):
     """Кнопку «тест: мне» нарисовали в тестовом режиме, потом включили настоящий: вслепую не отправляем."""
     a = (await w.ready())[0]
+    old = f"otk:all:{w.o.stamp([a])}:t"
     await real(w)
-    await w.h.press(ADMIN, "otk:all:t")
+    await w.h.press(ADMIN, old)
     await w.h.press(ADMIN, f"otk:go:{a.id}:t")
     await w.ticks(3)
     assert not w.account.sent and "Режим изменился" in w.h.toast
@@ -229,7 +230,7 @@ async def test_old_test_button_never_sends_for_real(w):
 
 async def test_approved_as_test_stays_test(w):
     await w.ready()
-    await w.h.press(ADMIN, "otk:all:t")
+    await w.send_all()
     await real(w)
     await w.ticks(2)
     assert [s.to for s in w.account.sent] == ["me"]
@@ -238,7 +239,7 @@ async def test_approved_as_test_stays_test(w):
 async def test_back_to_test_mode_catches_the_queue(w):
     await real(w)
     await w.ready()
-    await w.h.press(ADMIN, "otk:all:r")
+    await w.send_all()
     await w.h.press(ADMIN, "otk:mode:t")
     await w.ticks(2)
     assert [s.to for s in w.account.sent] == ["me"]
@@ -258,7 +259,7 @@ async def test_test_mode_returned_while_contact_is_checked(w):
     """Отклик уже одобрен по-настоящему и бот проверяет контакт, а владелец вернул тестовый режим."""
     await real(w)
     await w.ready()
-    await w.h.press(ADMIN, "otk:all:r")
+    await w.send_all()
 
     async def back():
         await w.h.press(ADMIN, "otk:mode:t")
@@ -271,7 +272,7 @@ async def test_working_day_ended_while_contact_is_checked(w):
     await real(w)
     a = (await w.ready())[0]
     w.clock.at(18, 59)
-    await w.h.press(ADMIN, "otk:all:r")
+    await w.send_all()
 
     async def late():
         w.clock.at(19, 1)
@@ -287,18 +288,18 @@ async def test_test_note_fits_with_longest_text_and_name(w):
     await w.o.build_pack()
     [a] = await w.o.drafts()
     await w.db.move_application(a.id, "draft", text="а" * 900)
-    await w.h.press(ADMIN, "otk:all:t")
+    await w.send_all()
     await w.ticks()                                                          # длину проверяет поддельный аккаунт
     assert len(w.account.sent) == 1
 
 
 async def test_tested_vacancy_can_be_sent_for_real_later(w):
     await w.ready()
-    await w.h.press(ADMIN, "otk:all:t")
+    await w.send_all()
     await w.ticks(2)
     await real(w)
     await w.o.build_pack()
-    await w.h.press(ADMIN, "otk:all:r")
+    await w.send_all()
     await w.ticks(2)
     assert [s.to for s in w.account.sent] == ["me", "hr_person0"]
 
@@ -307,7 +308,7 @@ async def test_tested_vacancy_can_be_sent_for_real_later(w):
 async def test_real_send_marks_applied_and_asks_later(w):
     await real(w)
     a = (await w.ready())[0]
-    await w.h.press(ADMIN, "otk:all:r")
+    await w.send_all()
     await w.ticks(2)
     [sent] = w.account.sent
     assert sent.to == "hr_person0" and sent.text == a.text and "ТЕСТ" not in sent.text and "езюме приложено" in sent.text
@@ -326,7 +327,7 @@ async def test_status_is_sending_before_telegram_is_asked(w):
     async def look(request):
         seen.append((await w.db.get_application(a.id)).status)
     w.account.on_send = look
-    await w.h.press(ADMIN, "otk:all:r")
+    await w.send_all()
     await w.ticks()
     assert seen == ["sending"]
 
@@ -337,7 +338,7 @@ async def test_daily_limit_is_shared_and_continues_tomorrow(w):
     await w.o.set(limit=10)
     assert len(await w.ready(8)) == 8
     await w.o.set(limit=5)
-    await w.h.press(ADMIN, "otk:all:r")
+    await w.send_all()
     await w.ticks(40)
     assert len(w.account.sent) == 5
     assert "исчерпан" in await w.o.eta()
@@ -361,7 +362,7 @@ async def test_pause_and_working_hours(w):
     await real(w)
     await w.ready(3)
     w.clock.at(9, 59)
-    await w.h.press(ADMIN, "otk:all:r")
+    await w.send_all()
     assert "начну сегодня в 10:00" in w.h.toast
     await w.ticks(1, step=59)
     assert not w.account.sent
@@ -386,7 +387,7 @@ async def test_same_person_once_in_60_days(w):
     await w.vacancy("hr_kaspi", text="SOC инженер на завод, обращаться @HR_Kaspi")
     await w.o.build_pack()
     assert len(await w.o.drafts()) == 1                                      # две вакансии одного человека — одна
-    await w.h.press(ADMIN, "otk:all:r")
+    await w.send_all()
     await w.ticks(2)
     assert len(w.account.sent) == 1
     m = await w.vacancy("hr_kaspi", text="SOC стажёр в новую команду, писать @hr_kaspi")
@@ -405,12 +406,12 @@ async def test_same_person_under_new_name(w):
     w.account.person("hr_first", id=777)
     await w.vacancy("hr_first")
     await w.o.build_pack()
-    await w.h.press(ADMIN, "otk:all:r")
+    await w.send_all()
     await w.ticks(2)
     w.account.person("hr_second", id=777)
     await w.vacancy("hr_second")
     await w.o.build_pack()
-    await w.h.press(ADMIN, "otk:all:r")
+    await w.send_all()
     await w.ticks(2)
     assert [s.to for s in w.account.sent] == ["hr_first"] and "уже получал отклик" in await w.told()
 
@@ -513,7 +514,7 @@ async def restart(w) -> Outreach:
 async def crash_while_sending(w):
     await real(w)
     a = (await w.ready())[0]
-    await w.h.press(ADMIN, "otk:all:r")
+    await w.send_all()
     w.account.hold = asyncio.Event()
     task = asyncio.create_task(w.o.tick())
     while (await w.db.get_application(a.id)).status != "sending":
@@ -571,7 +572,7 @@ async def test_restart_owner_drops_it(w):
 async def test_restart_keeps_queue_pause_and_gives_time_to_cancel(w):
     await real(w)
     await w.ready(2)
-    await w.h.press(ADMIN, "otk:all:r")
+    await w.send_all()
     await w.ticks(1, step=30)
     o = await restart(w)
     await w.ticks(3, step=20)
@@ -584,7 +585,7 @@ async def test_lost_connection(w):
     await real(w)
     a = (await w.ready())[0]
     w.account.check_fail = [ConnectionError(), ConnectionError()]            # до отправки: спокойно повторяем
-    await w.h.press(ADMIN, "otk:all:r")
+    await w.send_all()
     await w.ticks(2)
     assert not w.account.sent and (await w.db.get_application(a.id)).status == "approved"
     w.account.fail = [ConnectionError()]                                     # во время отправки: спрашиваем
@@ -599,7 +600,7 @@ async def test_account_limited_stops_everything(w, error):
     await real(w)
     await w.ready(3)
     await w.h.press(ADMIN, "otk:auto:on")
-    await w.h.press(ADMIN, "otk:all:r")
+    await w.send_all()
     w.account.fail = [error]
     await w.ticks(5)
     assert not w.account.sent and w.o.opt.stop and not w.o.opt.auto
@@ -610,7 +611,7 @@ async def test_account_limited_stops_everything(w, error):
     w.clock.at(12, days=1)
     await w.ticks(10)
     assert not w.account.sent and o.opt.stop
-    await w.h.press(ADMIN, "otk:all:r")
+    await w.send_all()
     assert "остановлены" in w.h.toast and not await w.db.applications(ADMIN, "approved")
     await w.h.press(ADMIN, "otk:resume")
     await w.h.tap(ADMIN, "Да, включить")
@@ -620,7 +621,7 @@ async def test_account_limited_stops_everything(w, error):
 async def test_account_limited_while_checking_contact(w):
     await real(w)
     await w.ready(2)
-    await w.h.press(ADMIN, "otk:all:r")
+    await w.send_all()
     w.account.check_fail = [PeerFloodError(None)]
     await w.ticks(3)
     assert not w.account.sent and w.o.opt.stop
@@ -630,7 +631,7 @@ async def test_flood_wait_waits_as_asked(w):
     await real(w)
     await w.ready()
     w.clock.at(12)
-    await w.h.press(ADMIN, "otk:all:r")
+    await w.send_all()
     w.account.fail = [FloodWaitError(None, capture=3600)]
     start = w.clock()
     await w.ticks(12, step=290)
@@ -647,7 +648,7 @@ async def test_flood_wait_waits_as_asked(w):
 async def test_closed_or_paid_chat_is_skipped_and_shown(w, error, why):
     await real(w)
     await w.ready(2)
-    await w.h.press(ADMIN, "otk:all:r")
+    await w.send_all()
     w.account.fail = [error]
     await w.ticks(4)
     assert len(w.account.sent) == 1 and not w.o.opt.stop                      # остальные уходят
@@ -659,7 +660,7 @@ async def test_stop_button_works_at_once(w):
     await real(w)
     await w.ready(3)
     await w.h.press(ADMIN, "otk:auto:on")
-    await w.h.press(ADMIN, "otk:all:r")
+    await w.send_all()
     await w.ticks(1)
     await w.h.press(ADMIN, "otk:stop")
     await w.ticks(20)
@@ -670,7 +671,7 @@ async def test_stop_button_works_at_once(w):
 async def test_stop_while_checking_the_contact(w):
     await real(w)
     a = (await w.ready())[0]
-    await w.h.press(ADMIN, "otk:all:r")
+    await w.send_all()
     started, go = asyncio.Event(), asyncio.Event()
     original = w.account.get_entity
 
@@ -689,7 +690,7 @@ async def test_stop_while_checking_the_contact(w):
 async def test_stop_in_the_middle_of_sending_asks(w):
     await real(w)
     a = (await w.ready())[0]
-    await w.h.press(ADMIN, "otk:all:r")
+    await w.send_all()
     w.account.hold = asyncio.Event()
     task = asyncio.create_task(w.o.tick())
     while (await w.db.get_application(a.id)).status != "sending" or not w.o._flights:
@@ -702,7 +703,7 @@ async def test_stop_in_the_middle_of_sending_asks(w):
 async def test_stop_button_is_on_every_screen(w):
     a = (await w.ready())[0]
     for data in ("otk:home", "otk:pack", "otk:hand", "otk:mode", "otk:auto", "otk:hour", "otk:lim", "otk:resume",
-                 f"otk:see:{a.id}"):
+                 f"otk:see:{a.id}", f"otk:edit:{a.id}"):
         await w.h.press(ADMIN, data)
         assert "⛔️ Остановить все отклики" in w.h.labels(ADMIN), data
 
@@ -710,7 +711,7 @@ async def test_stop_button_is_on_every_screen(w):
 async def test_cancel_one_from_the_queue(w):
     await real(w)
     a, b = await w.ready(2)
-    await w.h.press(ADMIN, "otk:all:r")
+    await w.send_all()
     await w.h.press(ADMIN, f"otk:no:{a.id}")
     await w.ticks(5)
     assert [s.to for s in w.account.sent] == [b.contact]
@@ -791,7 +792,7 @@ async def test_auto_respects_common_limit(w):
     await w.h.press(ADMIN, "otk:auto:off")
     await w.o.set(limit=1)
     await w.ready(1)
-    await w.h.press(ADMIN, "otk:all:r")
+    await w.send_all()
     await w.ticks(2)
     await w.h.press(ADMIN, "otk:auto:on")
     await w.vacancy("hr_ten", score=10)
@@ -878,7 +879,7 @@ async def test_stranger_cannot_press_anything(w):
     shown = []
     buttons = ["otk:home", "otk:stop", "otk:resume", "otk:resume:ok", "otk:mode", "otk:mode:r", "otk:mode:t", "otk:auto",
                "otk:auto:on", "otk:auto:off", "otk:hour", "otk:hour:9", "otk:lim", "otk:lim:10", "otk:pack", "otk:hand",
-               "otk:find", "otk:all:t", "otk:all:r", f"otk:new:{GROUP}:2", "cv:home", "cv:up:ru", "cv:see:ru", "cv:del:ru",
+               "otk:find", f"otk:all:{w.o.stamp(await w.o.shown())}:t", "otk:all:r", f"otk:new:{GROUP}:2", "cv:home", "cv:up:ru", "cv:see:ru", "cv:del:ru",
                "cv:delok:ru", "cv:as:ru", "n:otk:home"] + \
               [f"otk:{act}:{a.id}" for act in ("see", "edit", "del", "no", "now", "file", "done", "yes", "again", "lost", "re")] + \
               [f"otk:go:{a.id}:t", f"otk:go:{a.id}:r"]
@@ -953,7 +954,7 @@ async def test_cv_language_follows_vacancy(w):
     assert view.count("нет английского резюме, приложу русское") == 1         # предупредил
     w.o.cv.save("en", PDF)
     assert "нет английского" not in (await w.o.pack_view())[0]
-    await w.h.press(ADMIN, "otk:all:t")
+    await w.send_all()
     await w.ticks(4)
     files = {("hr_one" in s.text): s.path.rsplit("/", 1)[1] for s in w.account.sent}
     assert files == {True: "en.pdf", False: "ru.pdf"}
@@ -971,7 +972,7 @@ async def test_no_cv_nothing_is_sent(w):
 
 async def test_queue_waits_when_cv_is_deleted(w):
     await w.ready()
-    await w.h.press(ADMIN, "otk:all:t")
+    await w.send_all()
     w.o.cv.delete("ru")
     await w.ticks(3)
     assert not w.account.sent and "загрузите резюме" in await w.o.eta()
@@ -996,7 +997,7 @@ async def test_failure_does_not_break_the_rest(w, monkeypatch):
         nonlocal calls
         calls += 1
         raise RuntimeError("сломалось")
-    w.o.tick = broken
+    w.o.send_tick = broken
     task = asyncio.create_task(outreach_loop(w.o))
     while calls < 5:
         await asyncio.sleep(0.01)
@@ -1013,7 +1014,7 @@ async def test_no_account_no_sending(w):
     w.h.reader.status = "сбой"
     await w.h.press(ADMIN, "otk:home")
     assert "Нет связи" in w.h.screen(ADMIN)
-    await w.h.press(ADMIN, "otk:all:t")
+    await w.send_all()
     await w.ticks(3)
     assert not w.account.sent
     w.h.reader.available = True
@@ -1063,3 +1064,126 @@ async def test_cleanup_keeps_history_of_contacts(w):
     await w.db._exec("UPDATE outreach SET status = 'cancelled', updated_at = ? WHERE id = ?", (old, b.id))
     await w.db.cleanup(30)
     assert await w.db.get_application(a.id) and await w.db.get_application(b.id) is None
+
+
+# ---------- найдено при перепроверке ----------
+def break_messages(w, *words):
+    """Бот не может доставить владельцу сообщения с этими словами (нет связи с Telegram)."""
+    from aiogram.exceptions import TelegramBadRequest
+    from aiogram.methods import SendMessage
+    sender, normal = w.h.service.sender, w.h.service.sender._send
+
+    async def send(item):
+        if any(x in item.text for x in words):
+            raise TelegramBadRequest(SendMessage(chat_id=1, text="x"), "нет связи")
+        await normal(item)
+    sender._send = send
+
+    def repair():
+        sender._send = normal
+    return repair
+
+
+async def test_old_send_all_button_never_sends_unseen(w):
+    """Под вчерашней пачкой нажали «Отправить все», а черновики уже другие: новых владелец в ней не видел."""
+    await real(w)
+    await w.ready(2)
+    await w.h.press(ADMIN, "otk:pack")
+    old = w.h.visible(ADMIN)[-1]
+    data = next(b.callback_data for row in old.reply_markup.inline_keyboard for b in row if "Отправить все" in b.text)
+    await w.vacancy("hr_unseen", score=10)
+    await w.o.build_pack()
+    await w.h.press(ADMIN, data, old)
+    await w.ticks(10)
+    assert not w.account.sent and "Список изменился" in w.h.toast and "@hr_unseen" in w.h.screen(ADMIN)
+
+
+async def test_auto_never_sends_without_delivered_warning(w):
+    """Предупреждение за 30 минут не дошло — значит, владелец не мог нажать «Отмена», и отправлять нельзя."""
+    await auto_on(w)
+    break_messages(w, "Автомат: отправлю")
+    await w.vacancy("hr_ten", score=10)
+    await w.ticks(20)
+    assert not w.account.sent
+
+
+async def test_unsure_question_is_repeated_until_delivered(w):
+    """Связь пропала и у отправки, и у вопроса о ней: вопрос должен дойти, когда связь вернётся."""
+    await real(w)
+    await w.ready()
+    await w.h.press(ADMIN, "otk:pack")
+    await w.h.tap(ADMIN, "Отправить все")
+    repair = break_messages(w, "Не знаю, ушёл ли")
+    w.account.fail = [ConnectionError()]
+    await w.ticks(2)
+    assert "Не знаю, ушёл ли" not in await w.told()
+    repair()
+    await w.ticks(3)
+    assert (await w.told()).count("Не знаю, ушёл ли") == 1
+
+
+async def test_broken_settings_do_not_stop_the_bot(w):
+    for bad in ('{"limit": "много", "test": 0, "auto": "да", "hour": 99}', "[]", "null", "{", '{"test": false, "limit": null}'):
+        await w.db.kv_set("outreach", bad)
+        await w.o.load()
+        assert w.o.opt.auto is False and 1 <= w.o.opt.limit <= 10 and 0 <= w.o.opt.hour <= 23, bad
+        assert w.o.opt.test is ("false" not in bad), bad
+
+
+async def test_long_outage_keeps_the_application(w):
+    """Связи не было полчаса, ничего не ушло: отклик возвращается в черновики, а не пропадает."""
+    await real(w)
+    await w.ready()
+    await w.h.press(ADMIN, "otk:pack")
+    await w.h.tap(ADMIN, "Отправить все")
+    w.account.check_fail = [ConnectionError() for _ in range(3)]
+    await w.ticks(6)
+    assert not w.account.sent and len(await w.o.drafts()) == 1 and "вернул в черновики" in await w.told()
+
+
+async def test_one_broken_part_does_not_block_the_others(w):
+    await w.vacancy("hr_kaspi")
+
+    async def broken():
+        raise RuntimeError("сломалось")
+    w.o.send_tick = broken
+    w.clock.at(18, 1)
+    await w.ticks()
+    assert "отклики готовы" in await w.told()
+
+
+async def test_wrong_account_is_shown_before_going_real(w):
+    w.account.me = w.h.reader.me = types.User(55, is_self=True, first_name="Запасной", username="spare", access_hash=1)
+    await w.h.press(ADMIN, "otk:mode")
+    assert "@spare" in w.h.screen(ADMIN) and "не тот аккаунт" in w.h.screen(ADMIN)
+
+
+async def test_wrong_answer_does_not_cause_second_message(w):
+    """Отклик дошёл, но связь оборвалась, и владелец ошибся: ответил «не ушёл». Второго отклика человек не получит."""
+    await real(w)
+    await w.vacancy("hr_kaspi")
+    await w.o.build_pack()
+    await w.send_all()
+    w.account.fail_after = [ConnectionError()]
+    await w.ticks(2)
+    [a] = await w.db.applications(ADMIN, "sending")
+    await w.h.press(ADMIN, f"otk:lost:{a.id}")
+    assert len(w.account.sent) == 1 and "60 дней" in w.h.toast
+    m = await w.vacancy("hr_kaspi", text="SOC инженер на завод, обращаться @hr_kaspi")
+    await w.o.build_pack()
+    await w.h.press(ADMIN, f"otk:new:{GROUP}:{m.message_id}")
+    await w.db.cleanup(0)                                                    # уборка об этом не забывает
+    await w.ticks(5)
+    assert len(w.account.sent) == 1 and not await w.o.drafts() and "уже получал" in w.h.toast
+
+
+async def test_wrong_send_again_is_not_delivered_twice(w):
+    await real(w)
+    await w.ready()
+    await w.send_all()
+    w.account.fail_after = [ConnectionError()]
+    await w.ticks(2)
+    [a] = await w.db.applications(ADMIN, "sending")
+    await w.h.press(ADMIN, f"otk:again:{a.id}")
+    await w.ticks(3)
+    assert len(w.account.sent) == 1 and (await w.db.get_application(a.id)).status == "sent"

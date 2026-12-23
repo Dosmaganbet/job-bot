@@ -18,16 +18,17 @@ import logging
 import random
 import secrets
 import time
+import zlib
 from dataclasses import asdict, dataclass, fields
 from html import escape
 
 from .ai import AIUnavailable, Analysis
 from .bot.keyboards import BLUE, GREEN, RED, btn, markup, url_btn
 from .cv import CV_NAME, LANGS, CvStore
-from .db import Application, StoredMessage, User
+from .db import APPLICATION_STATUSES, Application, StoredMessage, User
 from .formatting import brief, find_contact, good_url
 from .messenger import Busy, Messenger, Person, Refused, Restricted
-from .reply import language, original, problem, telegram_names, utf16, with_cv_phrase
+from .reply import language, original, problem, sentences, telegram_names, utf16, with_cv_phrase
 from .sender import Outgoing
 from .service import VacancyService, plural
 
@@ -50,7 +51,9 @@ CHECK_TIMEOUT, SEND_TIMEOUT = 150, 240       # короткие FloodWait (до 
 NET_RETRY, NET_TRIES = 300, 3       # нет связи до отправки: повторить через 5 минут, всего 3 раза
 WARM_UP = 60                        # после запуска сначала разбираем нажатые кнопки (вдруг там «Отмена»)
 TICK = 15
+RETELL, LOST_MAX = 300, 30          # не дошло сообщение владельцу — повторяем раз в 5 минут, помним последние 30
 
+SENTENCES_MAX = 7                   # просим 3–5 предложений, ещё два — приветствие и «резюме приложено»
 NAME_MAX = 40                       # сколько знаков имени показать в пометке «ТЕСТ»
 
 UNSURE = "unsure"
@@ -107,17 +110,22 @@ class Outreach:
         self._auto_at = 0
         self._pack_at = 0
         self._alarm_at = -float(ALARM_EVERY)
+        self._lost: list[tuple[int, str, object]] = []      # сообщения владельцу, которые не дошли: (когда повторить, …)
 
     # ---------- настройки ----------
     async def load(self) -> None:
+        """Испорченное значение заменяется безопасным: тестовый режим, автомат выключен. Запуску бота это не мешает."""
         try:
             saved = json.loads(await self.db.kv_get(KEY, "{}"))
         except ValueError:
+            saved = None
+        if not isinstance(saved, dict):
             log.error("Настройки откликов не прочитались — беру безопасные: тестовый режим, автомат выключен")
             saved = {}
-        known = {f.name for f in fields(Options)}
-        self.opt = Options(**{k: v for k, v in saved.items() if k in known})
+        self.opt = Options(**{f.name: saved[f.name] for f in fields(Options)
+                              if f.name in saved and type(saved[f.name]) is type(f.default)})
         self.opt.limit = max(1, min(LIMIT_MAX, self.opt.limit))
+        self.opt.hour = self.opt.hour if 0 <= self.opt.hour <= 23 else Options.hour
 
     async def set(self, **values) -> None:
         for k, v in values.items():
@@ -161,6 +169,18 @@ class Outreach:
         if self.opt.wait_until > self.now():
             return f"Telegram просил подождать: продолжу в {self.clock_text(self.opt.wait_until)}."
         return "Первый уйдёт через несколько минут, между откликами пауза 2–5 минут."
+
+    def account_lines(self) -> list[str]:
+        """С какого аккаунта уходят отклики и тот ли это аккаунт."""
+        who = self.messenger.me
+        if not self.messenger.ready:
+            return [f"❗️ Нет связи с вашим аккаунтом Telegram: {escape(self.messenger.reader.status)}"]
+        if not who:
+            return []
+        name = f"@{who.username}" if who.username else (who.first_name or "без имени")
+        return [f"👤 Пишу с аккаунта {escape(name)}"] + (
+            ["⚠️ Это не тот аккаунт, с которого вы управляете ботом: отклики и «Избранное» будут в нём"]
+            if who.id != self.owner else [])
 
     # ---------- чего не хватает ----------
     async def user(self) -> User | None:
@@ -239,9 +259,10 @@ class Outreach:
         names: set[str] = set()
         for m in await self.db.applied_messages(self.owner, since):
             names |= telegram_names(m.text)
-        for a in await self.db.applications(self.owner, "draft", "approved", "sending", "sent"):
+        for a in await self.db.applications(self.owner, *APPLICATION_STATUSES):
             active = a.status in ("draft", "approved")
-            if a.kind == "telegram" and (active or a.sent_at >= since and (self.opt.test or not a.test)):
+            wrote = a.status in ("sending", "sent") and a.sent_at >= since and (self.opt.test or not a.test)
+            if a.kind == "telegram" and (active or wrote or a.maybe_at >= since):
                 names.add(a.contact)
         return names
 
@@ -249,15 +270,18 @@ class Outreach:
     async def write(self, user: User, m: StoredMessage, again: bool = False) -> tuple[str, str]:
         """(текст, язык вакансии). Текст, который не прошёл проверку, пишется заново один раз."""
         lang = language(original(m.text) if len(original(m.text)) > 40 else m.text)
-        why = ""
+        why, long = "", ""
         for attempt in range(2):
             text = await self.service.ai.draft_reply(m.text, user.about, user.name, lang="en" if lang == "en" else "auto",
                                                      again=again or attempt > 0, attached=True)
             text = with_cv_phrase(text, lang)
             why = problem(text, user.about, m.text, lang)
-            if not why:
+            if not why and (attempt or sentences(text) <= SENTENCES_MAX):
                 return text, lang
-            log.info("Текст отклика не прошёл проверку: %s", why)
+            long = long or ("" if why else text)
+            log.info("Текст отклика пишу заново: %s", why or "слишком длинный")
+        if long:
+            return long, lang
         raise NoText(why)
 
     # ---------- пачка ----------
@@ -365,15 +389,15 @@ class Outreach:
             return "Текст отклика пустой."
         if await self.db.is_applied(self.owner, a.chat_id, a.message_id):
             return "На эту вакансию вы уже откликнулись."
-        if await self.was_contacted(a.contact, 0, self.opt.test):
+        if await self.was_contacted(a.contact, 0, self.opt.test, a.id):
             return f"@{a.contact} уже получал ваш отклик за последние {CONTACT_DAYS} дней."
         ok = await self.db.move_application(a.id, "draft", status="approved", test=int(self.opt.test), note="", tries=0,
                                             send_at=self.now())
         return "" if ok else "Этот отклик уже обработан."
 
-    async def was_contacted(self, contact: str, peer_id: int, test: bool) -> bool:
+    async def was_contacted(self, contact: str, peer_id: int, test: bool, skip_id: int = 0) -> bool:
         since = self.now() - CONTACT_DAYS * 86400
-        if await self.db.was_contacted(self.owner, contact, peer_id, since, test):
+        if await self.db.was_contacted(self.owner, contact, peer_id, since, test, skip_id):
             return True
         return any(contact in telegram_names(m.text) for m in await self.db.applied_messages(self.owner, since))
 
@@ -432,14 +456,23 @@ class Outreach:
                 return
             row = await self.db.add_application(
                 f.m, self.owner, title=f.title, kind=f.kind, contact=f.contact, text=text, lang=lang, score=f.score,
-                mode="auto", status="error" if note else "approved", test=int(self.opt.test), note=note,
+                mode="auto", status="error" if note else "draft", test=int(self.opt.test), note=note,
                 send_at=self.now() + AUTO_DELAY)
             if row and not note:
                 room -= 1
-                if self.opt.stop:                        # «Остановить» нажали, пока записывали в базу
-                    await self.db.move_application(row.id, "approved", status="draft", send_at=0)
-                    return
-                self.tell(*await self.auto_view(row))
+                await self.warn(row)
+
+    async def warn(self, a: Application) -> None:
+        """Отклик одобряется и отсчёт 30 минут начинается, только когда предупреждение дошло до владельца.
+        Не дошло — остаётся в черновиках: без возможности нажать «Отмена» отправлять нельзя."""
+        async def seen() -> None:
+            if self.opt.auto and not self.opt.stop:
+                await self.db.move_application(a.id, "draft", status="approved", send_at=self.now() + AUTO_DELAY)
+
+        async def unseen() -> None:
+            log.warning("Предупреждение автомата не дошло — отклик %s оставляю в черновиках", a.id)
+
+        self.tell(*await self.auto_view(a), on_sent=seen, on_fail=unseen)
 
     # ---------- отправка ----------
     async def _guard(self, coro, timeout: float):
@@ -482,7 +515,7 @@ class Outreach:
             return "на эту вакансию вы уже откликнулись"
         if m.text_hash in await self.db.disliked_hashes(self.owner):
             return "вы скрыли эту вакансию"
-        if await self.was_contacted(a.contact, 0, test):
+        if await self.was_contacted(a.contact, 0, test, a.id):
             return f"@{a.contact} уже получал отклик за последние {CONTACT_DAYS} дней"
         return "" if a.text.strip() else "пустой текст"
 
@@ -494,7 +527,7 @@ class Outreach:
         lang, _ = self.cv.pick(a.lang)
         try:
             who: Person = await self._guard(self.messenger.check(a.contact), CHECK_TIMEOUT)
-            if await self.was_contacted(a.contact, who.id, test):
+            if await self.was_contacted(a.contact, who.id, test, a.id):
                 return await self.fail(a, f"этот человек уже получал отклик за последние {CONTACT_DAYS} дней")
             file = await self._guard(self.messenger.upload(self.cv.path(lang), CV_NAME), SEND_TIMEOUT)
         except Stopped:
@@ -508,14 +541,18 @@ class Outreach:
         except Exception as e:                           # до отправки дело не дошло — можно повторить
             log.warning("Отклик %s: нет связи до отправки (%s)", a.id, type(e).__name__)
             if a.tries + 1 >= NET_TRIES:
-                return await self.fail(a, "не получилось связаться с Telegram")
+                if await self.db.move_application(a.id, "approved", status="draft", send_at=0):
+                    self.tell(f"⚠️ Не получилось связаться с Telegram. Отклик на <b>{escape(a.title)}</b> не ушёл, вернул в "
+                              "черновики.", [[btn("📬 Готовые отклики", "n:otk:pack")]])
+                return
             await self.db.move_application(a.id, "approved", tries=a.tries + 1)
             return await self.set(next_at=self.now() + NET_RETRY)
 
         # Точка невозврата: сначала запись в базу, потом отправка. Проверка контакта могла занять минуты —
         # за это время владелец мог вернуть тестовый режим, а рабочие часы — закончиться
         test = a.test or self.opt.test
-        number = a.random_id or secrets.randbits(62) + 1
+        same = a.random_id and a.test == test            # повтор после обрыва — с прежним номером
+        number = a.random_id if same else secrets.randbits(62) + 1
         if self.opt.stop or not self.work_time() or not await self.db.move_application(
                 a.id, "approved", status="sending", test=int(test), random_id=number, peer_id=who.id, sent_at=self.now()):
             return                                       # отменили, пока проверяли контакт
@@ -536,8 +573,7 @@ class Outreach:
             await self.wait(e.seconds)
         except Exception as e:                           # обрыв связи, время вышло или нажали «Остановить»
             log.warning("Отклик %s: неизвестно, ушёл ли (%s)", a.id, type(e).__name__)
-            await self.db.move_application(a.id, "sending", note=UNSURE)
-            await self.ask_unsure(a.id)
+            await self.unsure(a.id)
         else:
             await self.sent(a.id)
         await self.pause()
@@ -585,9 +621,11 @@ class Outreach:
         await self.set(wait_until=until)
 
     # ---------- «не знаю, ушёл ли» ----------
-    async def ask_unsure(self, app_id: int) -> None:
+    async def unsure(self, app_id: int) -> None:
+        """Непонятно, ушёл ли отклик: запоминаем это навсегда и спрашиваем владельца."""
         a = await self.db.get_application(app_id)
-        if a is None or a.status != "sending":
+        if a is None or not await self.db.move_application(
+                app_id, "sending", note=UNSURE, maybe_at=a.maybe_at if a.test else a.sent_at):
             return
         where = "«Избранное» (это был тест)" if a.test else f"чат с @{escape(a.contact)}"
         self.tell(f"❓ <b>Не знаю, ушёл ли отклик</b>\n{escape(a.title)} → @{escape(a.contact)}\n\nСвязь прервалась в "
@@ -600,18 +638,27 @@ class Outreach:
         """После запуска: всё, что было «отправляется», само не повторяем, а спрашиваем владельца."""
         rows = await self.db.applications(self.owner, "sending")
         for a in rows:
-            await self.db.move_application(a.id, "sending", note=UNSURE)
-            await self.ask_unsure(a.id)
+            await self.unsure(a.id)
         for a in await self.db.applications(self.owner, "approved"):
             if a.mode == "auto":                         # бот был выключен: дадим время нажать «Отмена»
                 await self.db.move_application(a.id, "approved", send_at=max(a.send_at, self.now() + NET_RETRY))
         return len(rows)
 
     # ---------- сообщения владельцу ----------
-    def tell(self, text: str, kb=None) -> None:
-        if isinstance(kb, list):
-            kb = markup(kb)
-        self.service.sender.put(Outgoing(self.owner, text, markup=kb))
+    def tell(self, text: str, kb=None, on_sent=None, on_fail=None) -> None:
+        """Пишет владельцу. Не дошло (например, пропала связь) — повторит через 5 минут."""
+        kb = markup(kb) if isinstance(kb, list) else kb
+
+        async def lost() -> None:
+            self._lost = [*self._lost, (self.now() + RETELL, text, kb)][-LOST_MAX:]
+
+        self.service.sender.put(Outgoing(self.owner, text, markup=kb, on_sent=on_sent, on_fail=on_fail or lost))
+
+    async def retell_tick(self) -> None:
+        due = [x for x in self._lost if x[0] <= self.now()]
+        self._lost = [x for x in self._lost if x[0] > self.now()]
+        for _, text, kb in due:
+            self.tell(text, kb)
 
     def cv_line(self, lang: str) -> str:
         """«📎 Doskhan_Dosmaganbet_CV.pdf (английское)» и предупреждение, если нужного резюме нет."""
@@ -634,10 +681,19 @@ class Outreach:
             "нет английского резюме, приложу русское" if a.lang == "en" else "нет русского резюме, приложу английское")
         return f"{n}. {points}{head}\n      ✉️ {escape(contact_label(a)[:80])}{warn}"
 
+    async def shown(self) -> list[Application]:
+        """Черновики, которые видны в пачке."""
+        return (await self.drafts())[:LIMIT_MAX]
+
+    @staticmethod
+    def stamp(items: list[Application]) -> str:
+        """Отпечаток списка под кнопкой «Отправить все»: старая кнопка не отправит то, чего владелец в ней не видел."""
+        return f"{zlib.crc32(','.join(str(a.id) for a in items).encode()):08x}"
+
     async def pack_view(self) -> tuple[str, object]:
         """«Нашёл N вакансий, отклики готовы» и очередь на отправку."""
         theme = self.service.theme_for(await self.user())
-        ready, queue = (await self.drafts())[:LIMIT_MAX], (await self.queue())[:LIMIT_MAX]
+        ready, queue = await self.shown(), (await self.queue())[:LIMIT_MAX]
         rows, lines = [], []
         if ready:
             n = len(ready)
@@ -665,7 +721,7 @@ class Outreach:
             if ready:
                 if self.opt.test:
                     lines += ["", "🧪 <i>Тестовый режим: всё уйдёт вам в «Избранное», а не работодателям.</i>"]
-                rows.append([self.send_button(f"🚀 Отправить все · {len(ready)}", "otk:all")])
+                rows.append([self.send_button(f"🚀 Отправить все · {len(ready)}", f"otk:all:{self.stamp(ready)}")])
             else:
                 rows.append([btn("🔎 Подобрать сейчас", "otk:find", BLUE)])
         else:
@@ -716,9 +772,13 @@ class Outreach:
                                       "обычно, подробности в логе.")
 
     async def tick(self) -> None:
-        await self.send_tick()
-        await self.auto_tick()
-        await self.pack_tick()
+        """Сбой в одной части (например, в подборе) не мешает остальным."""
+        for part in (self.retell_tick, self.send_tick, self.auto_tick, self.pack_tick):
+            try:
+                await part()
+            except Exception as e:
+                log.exception("Ошибка в откликах (%s), продолжу позже", part.__name__)
+                self.alarm(e)
 
 
 async def outreach_loop(o: Outreach) -> None:
@@ -734,11 +794,7 @@ async def outreach_loop(o: Outreach) -> None:
         log.warning("После запуска неясно, ушли ли отклики: %s — спросил владельца", n)
     await asyncio.sleep(WARM_UP)
     while True:
-        try:
-            await o.tick()
-        except Exception as e:
-            log.exception("Ошибка в откликах, продолжу позже")
-            o.alarm(e)
+        await o.tick()
         await asyncio.sleep(TICK)
 
 
