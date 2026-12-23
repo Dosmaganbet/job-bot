@@ -1,6 +1,7 @@
 """Отклики от имени владельца на поддельном аккаунте Telegram: настоящих сообщений никто не получает."""
 import asyncio
 import random
+import shutil
 import sqlite3
 import subprocess
 from datetime import datetime, timedelta, timezone
@@ -987,9 +988,14 @@ async def test_queue_waits_when_cv_is_deleted(w):
     assert len(w.account.sent) == 1
 
 
-def test_cv_never_gets_into_git():
-    for path in ("data/cv/ru.pdf", "data/cv/en.pdf", "resume.pdf"):
-        assert subprocess.run(["git", "check-ignore", "-q", path], cwd=ROOT).returncode == 0, path
+@pytest.mark.skipif(shutil.which("git") is None, reason="git не установлен")
+def test_cv_never_gets_into_git(tmp_path):
+    """Правила берём из .gitignore проекта, а проверяем в пустом хранилище: проект могли скачать архивом, без git."""
+    shutil.copy(ROOT / ".gitignore", tmp_path)
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    for path in ("data/cv/ru.pdf", "data/cv/en.pdf", "resume.pdf", ".env", "data/bot.db"):
+        assert subprocess.run(["git", "check-ignore", "-q", path], cwd=tmp_path).returncode == 0, path
+    assert subprocess.run(["git", "check-ignore", "-q", "README.md"], cwd=tmp_path).returncode == 1
 
 
 # ---------- надёжность ----------

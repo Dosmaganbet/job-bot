@@ -97,3 +97,32 @@ async def test_bad_text_is_rewritten_once_then_dropped(w):  # noqa: F811
     ("Почта hr@kaspi.kz", set()), ("Почта: hr @kaspi.kz", set()), ("info@ kaspi.kz, @HR_Kaspi", {"hr_kaspi"})])
 def test_mail_with_a_space_is_not_a_telegram_name(text, names):
     assert reply.telegram_names(text) == names
+
+
+HELLO = "Здравствуйте! Заинтересовала вакансия «SOC-аналитик». Знаю Linux. Резюме приложил."
+
+
+@pytest.mark.parametrize("raw, clean", [
+    (HELLO, HELLO), (f"Вот отклик:\n\n{HELLO}", HELLO), (f"Вот короткий отклик на вакансию SOC-аналитика:\n{HELLO}", HELLO),
+    (f"Отклик:\n{HELLO}", HELLO), (f"**Готовый отклик:**\n\n{HELLO}", HELLO), (f"Текст отклика: {HELLO}", HELLO), (f"«{HELLO}»", HELLO),
+    (f"\"{HELLO}\"", HELLO), (f"Вот отклик:\n\n«{HELLO}»", HELLO), (f"Тема: Отклик на вакансию SOC\n\n{HELLO}", HELLO),
+    (f"Вот письмо:\n\nТема письма: Отклик\n\n{HELLO}", HELLO),
+    (HELLO.replace("SOC-аналитик", "**SOC-аналитик**").replace("Linux", "*Linux*"), HELLO),
+    ("Here's a short reply:\n\n\"Hello! I am interested in the SOC position. My CV is attached.\"",
+     "Hello! I am interested in the SOC position. My CV is attached."),
+    ("Subject: Application\n\nHello! My CV is attached.", "Hello! My CV is attached."),
+    # это трогать нельзя
+    ("«Kaspi» ищет аналитика, и меня заинтересовала вакансия «SOC-аналитик»", "«Kaspi» ищет аналитика, и меня заинтересовала вакансия «SOC-аналитик»"),
+    ("\"Kaspi\" ищет аналитика, заинтересовала вакансия \"SOC\"", "\"Kaspi\" ищет аналитика, заинтересовала вакансия \"SOC\""),
+    ("Здравствуйте! Пишу по вакансии: SOC-аналитик. Резюме приложил.", "Здравствуйте! Пишу по вакансии: SOC-аналитик. Резюме приложил."),
+    ("Добрый день! Откликаюсь на вакансию SOC. Мои навыки: Linux, сети.", "Добрый день! Откликаюсь на вакансию SOC. Мои навыки: Linux, сети."),
+    ("***Здравствуйте!*** Резюме приложил.", "Здравствуйте! Резюме приложил."),
+    ("Здравствуйте! 2*3*4 и a_b_c", "Здравствуйте! 2*3*4 и a_b_c"), ("Меня зовут ______, я студент", "Меня зовут ______, я студент")])
+def test_extra_words_around_the_letter_are_removed(raw, clean):
+    assert reply.tidy(raw) == clean
+
+
+async def test_automation_sends_a_clean_letter(w):  # noqa: F811
+    w.ai.reply = f"Вот ваш отклик:\n\n«{HELLO} Буду рад созвониться.»"
+    a = await w.ready()
+    assert [x.text for x in a] == [f"{HELLO} Буду рад созвониться."]

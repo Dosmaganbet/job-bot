@@ -37,6 +37,7 @@ log = logging.getLogger(__name__)
 HOST = "smtp.gmail.com"
 PORTS = ((465, True), (587, False))     # (порт, шифрование сразу). Порт 25 на серверах Oracle закрыт
 CONNECT_TIMEOUT, TIMEOUT = 15, 30       # секунд на соединение и на каждый ответ сервера
+LAST_TIMEOUT = 120                      # ... и на последний: письмо уже передано, Gmail проверяет вложение на вирусы
 CHUNK = 32 * 1024
 MYSELF = "[127.0.0.1]"                  # так представляемся серверу: имя вашего компьютера никуда не уходит
 
@@ -227,6 +228,7 @@ class Mailer:
                 flight.check()
                 smtp.send(data[i:i + CHUNK])
             flight.commit()
+            smtp.sock.settimeout(LAST_TIMEOUT)
             smtp.send(b".\r\n")
             self._expect(smtp.getreply(), 250)
             done = True

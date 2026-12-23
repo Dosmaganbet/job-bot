@@ -48,6 +48,7 @@ from .reply import (
     sentences,
     style,
     telegram_names,
+    tidy,
     utf16,
     with_cv_phrase,
 )
@@ -397,7 +398,7 @@ class Outreach:
         for attempt in range(2):
             text = await self.service.ai.draft_reply(m.text, user.about, name, lang=lang, again=again or attempt > 0,
                                                      attached=True, title=job, hint=style(self.rnd, lang), fix=fix)
-            text = with_cv_phrase(plain_dashes(text), lang)
+            text = with_cv_phrase(plain_dashes(tidy(text)), lang)
             why = problem(text, user.about, m.text, lang, f"{title} {job}")
             flaw = "" if why else self.flaw(text, job, lang, past)
             if not why and (attempt or not flaw):

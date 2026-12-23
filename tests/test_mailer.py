@@ -1,5 +1,6 @@
 """Отправка писем: настоящий код почты с поддельным сервером Gmail. Настоящих писем никто не получает."""
 import logging
+import os
 import shutil
 import smtplib
 import ssl
@@ -161,7 +162,7 @@ def test_merge_env_brings_mail_to_the_server(tmp_path):
     server.write_text("BOT_TOKEN=server\nGMAIL_APP_PASSWORD=old\n", encoding="utf-8")
     laptop.write_text("BOT_TOKEN=laptop\nGMAIL_ADDRESS=me@gmail.com\nGMAIL_APP_PASSWORD=abcd efgh ijkl mnop\n", encoding="utf-8")
     out = subprocess.run([sys.executable, str(ROOT / "scripts/merge_env.py"), str(server), str(laptop)], capture_output=True,
-                         encoding="utf-8", env={"PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"}, check=True)
+                         encoding="utf-8", env=os.environ | {"PYTHONUTF8": "1"}, check=True)
     text = server.read_text(encoding="utf-8")
     assert "GMAIL_ADDRESS=me@gmail.com" in text and "GMAIL_APP_PASSWORD=abcd efgh ijkl mnop" in text and "BOT_TOKEN=server" in text
     assert "GMAIL_APP_PASSWORD" in out.stdout and "abcd" not in out.stdout + out.stderr
@@ -185,6 +186,17 @@ def test_break_after_the_last_dot_means_unknown(gmail, pdf, stage, arrived):
     with pytest.raises(M.Unclear):
         post(gmail, letter(pdf))
     assert len(gmail.inbox) == arrived
+
+
+def test_slow_answer_after_the_last_dot(gmail, pdf):
+    """Gmail проверяет вложение на вирусы и отвечает не сразу: это не обрыв, спрашивать владельца незачем."""
+    m, flight = gmail.mailer(), M.Flight()
+    smtp = m.open(flight)
+    smtp.sock.settimeout(0.3)                                             # на обычный ответ ждём недолго
+    gmail.hold["dot"] = threading.Event()
+    threading.Timer(1, gmail.hold["dot"].set).start()
+    m.send(smtp, letter(pdf), flight)
+    assert len(gmail.inbox) == 1
 
 
 @pytest.mark.parametrize("stage, answer, error, why", [

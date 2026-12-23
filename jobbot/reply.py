@@ -152,6 +152,32 @@ def asks_telegram(text: str) -> bool:
     return not any(_MAIL_CUE.search(line) for line in _BREAK.split(text) if mail_addresses(line))
 
 
+# «Вот отклик:», «Here is your reply:», «Тема: …» — это AI говорит с нами, а не с работодателем
+_PREFACE = re.compile(r"^\W*(?:(?:вот|here(?:'s|\s+is))\b[^\n:]{0,80}|(?:\w+\s+)?(?:отклик|письмо|сообщение|letter|reply|message)|"
+                      r"(?:готовый\s+)?текст\s+\w+)\s*:\s*", re.I)
+_HEADER = re.compile(r"^\W*(?:тема(?:\s+\w+)?|subject)\s*:[^\n]*\n+", re.I)
+_BOLD = re.compile(r"(?<!\w)(\*{1,3}|__)(?=[^\s_*])([^*\n]+?)(?<=[^\s_*])\1(?!\w)")      # «____» — заглушка, её не трогаем
+_QUOTES = {"«": "»", "“": "”", "„": "“", '"': '"'}
+
+
+def tidy(text: str) -> str:
+    """Убирает то, что AI иногда добавляет вокруг письма: вступление, строку «Тема», кавычки, звёздочки."""
+    text = _BOLD.sub(r"\2", text.strip())
+    for _ in range(2):                              # «Вот отклик:» и под ним «Тема: …»
+        text = _HEADER.sub("", _PREFACE.sub("", text, count=1), count=1).strip()
+        close = _QUOTES.get(text[:1])
+        if close and text.endswith(close) and len(text) > 2:
+            inner, depth = text[1:-1], 0
+            for ch in inner:                        # «Kaspi» … «SOC-аналитик» — это две пары кавычек, а не письмо в кавычках
+                depth += 1 if ch == text[0] != close else -1 if ch == close else 0
+                if depth < 0 and close != '"':
+                    break
+            else:
+                if close != '"' or inner.count('"') % 2 == 0 and not re.match(r'[^".!?]{1,60}"', inner):
+                    text = inner.strip()
+    return text
+
+
 def plain_dashes(text: str) -> str:
     """Без длинных тире: по ним сразу видно, что текст писал AI."""
     text = re.sub(r"(?<=\d)\s*[—–―]\s*(?=\d)", "-", text)
