@@ -257,7 +257,7 @@ class Harness:
         feed_module._ai_used.clear()
         self.settings = Settings(bot_token="42:TEST", api_id=1, api_hash="h", admin_id=ADMIN, **settings_kw)
         self.account = self.reader.client
-        self.outreach = Outreach(service, Messenger(self.reader), CvStore(Path(db.path).parent / "cv"))
+        self.outreach = Outreach(service, Messenger(self.reader), CvStore(Path(db.path).parent / "cv"))   # почта не подключена
         self.dp = build_dispatcher(db=db, settings=self.settings, service=service, reader=self.reader, sender=sender,
                                    outreach=self.outreach)
         self.dp.errors.handlers.clear()          # в тестах ошибка должна быть видна, а не «что-то пошло не так»

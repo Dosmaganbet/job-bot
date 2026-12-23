@@ -38,6 +38,7 @@ from .config import Settings
 from .cv import CvStore
 from .db import Database, now
 from .feeds import feeds_loop, seed_feeds
+from .mailer import Mailer
 from .maintenance import Liveness, backup_loop, healthcheck_loop
 from .messenger import Messenger
 from .outreach import Outreach, outreach_loop
@@ -205,7 +206,7 @@ async def announce_whats_new(db: Database, service: VacancyService) -> None:
                                     photo=FSInputFile(ASSETS / (NEWYEAR if theme.ny else WELCOME))))
 
 
-OUTREACH_NEWS_KEY = "whats_new_outreach"
+OUTREACH_NEWS_KEY = "whats_new_outreach_mail"
 
 
 async def announce_outreach(db: Database, service: VacancyService) -> None:
@@ -214,10 +215,12 @@ async def announce_outreach(db: Database, service: VacancyService) -> None:
         return
     await db.kv_set(OUTREACH_NEWS_KEY, "1")
     service.sender.put(Outgoing(service.admin_id, (
-        "🚀 <b>Новое: отклики от вашего имени</b>\n\nНахожу подходящие вакансии, пишу отклик, прикладываю ваше резюме и "
-        "отправляю работодателю в Telegram. Видите это только вы.\n\n🧪 Сейчас включён тестовый режим: отклики приходят вам в "
-        "«Избранное». Начните с загрузки резюме."),
-        markup=kb.markup([[kb.btn("📎 Загрузить резюме", "n:cv:home", kb.BLUE)], [kb.btn("🚀 Отклики", "n:otk:home")]])))
+        "🚀 <b>Новое: отклики от вашего имени</b>\n\nНахожу подходящие вакансии, пишу короткое письмо, прикладываю ваше резюме и "
+        "отправляю работодателю в Telegram или на почту. Видите это только вы.\n\n"
+        "🤖 Автомат может отвечать сразу, как вышла вакансия. Он выключен, пока вы сами его не включите.\n"
+        "🧪 Сейчас включён тестовый режим: всё приходит только вам.\n\nНачните с загрузки резюме."),
+        markup=kb.markup([[kb.btn("📎 Загрузить резюме", "n:cv:home", kb.BLUE)],
+                          [kb.btn("✉️ Как подключить почту", "n:otk:mail")], [kb.btn("🚀 Отклики", "n:otk:home")]])))
 
 
 async def morning_loop(db: Database, service: VacancyService, settings: Settings) -> None:
@@ -297,7 +300,8 @@ async def run(settings: Settings) -> None:
         reader = UnavailableReader(status)
         service.notify_admin("Файл сессии читателя повреждён, вакансии из групп не читаются. "
                              "Войдите заново: login.bat (на сервере: sudo docker compose run --rm bot python login.py)")
-    outreach = Outreach(service, Messenger(reader), CvStore(settings.data_dir / "cv"))
+    outreach = Outreach(service, Messenger(reader), CvStore(settings.data_dir / "cv"),
+                        mailer=Mailer(settings.gmail_address, settings.gmail_app_password))
     await outreach.load()
     dp = build_dispatcher(db=db, settings=settings, service=service, reader=reader, sender=sender, outreach=outreach)
 

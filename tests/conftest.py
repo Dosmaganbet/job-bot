@@ -65,7 +65,9 @@ class FakeAI:
         self.calls = 0
         self.down = False
         self.scores = {}          # uid -> оценка
-        self.contact = ""         # какой контакт «нашёл» AI; "text" — первое @имя из текста
+        self.contact = ""         # какой контакт «нашёл» AI; "text" — первое @имя или почта из текста
+        self.mail = {}            # что ещё AI ответил про почту: email, telegram_only, mail_subject
+        self.old_analysis = False
         self.reply = "Здравствуйте! Меня заинтересовала вакансия. Знаю Linux и сети, быстро учусь. Готов созвониться."
         self.heard = "Ищу стажировку SOC в Астане"
         self.llm = type("L", (), {"has_vision": lambda self: True, "vision_ready": lambda self: True})()
@@ -83,18 +85,25 @@ class FakeAI:
         self.calls += 1
         low = text.lower()
         contact = "@hr" if "@hr" in low else ""
+        mails = re.findall(r"[\w.+-]+@[\w-]+\.[\w.-]*\w", text)
         if self.contact:
-            names = re.findall(r"@\w{5,}", text)
+            names = re.findall(r"(?<![\w.])@\w{5,}", text) + mails
             contact = self.contact if self.contact != "text" else names[0] if names else ""
         a = Analysis(is_vacancy="резюме" not in low, scam="в день" in low,
                      scam_reason="обещают большой доход без опыта" if "в день" in low else "",
                      title=text.splitlines()[0][:40], city="Астана" if "астан" in low else "",
                      level="junior" if "junior" in low else "", summary="Суть: " + text[:30],
-                     contact=contact,
+                     contact=contact, **self.mail_answer(mails),
                      skills=(["Linux", "SIEM"] if "soc" in low else []) + (["Python"] if "python" in low else []))
         for uid in profiles:
             a.scores[uid] = (self.scores.get(uid, 8), "тест")
         return a
+
+    def mail_answer(self, mails):
+        """Что AI ответил про почту. None — «разбор из прошлой версии», тогда про почту не спрашивали."""
+        if self.old_analysis:
+            return {}
+        return {"email": mails[0] if mails else None} | self.mail
 
     async def make_filter(self, profile):
         from jobbot.ai import AIUnavailable
@@ -103,12 +112,13 @@ class FakeAI:
         return {"profile": "Ищет: " + profile, "include": ["soc", "pentest"], "exclude": ["senior"],
                 "required": []}
 
-    async def draft_reply(self, vacancy, about, name, lang="auto", again=False, attached=False):
+    async def draft_reply(self, vacancy, about, name, lang="auto", again=False, attached=False, **kw):
         if self.down:
             from jobbot.ai import AIUnavailable
             raise AIUnavailable("down")
         if attached:
             self.drafts = getattr(self, "drafts", 0) + 1
+            self.asked = {"name": name, "lang": lang, **kw}
             if lang == "en":
                 return "Hello! I am interested in this position. I know Linux and networks. I can have a call any time."
             return self.reply.pop(0) if isinstance(self.reply, list) else self.reply

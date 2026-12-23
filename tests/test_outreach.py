@@ -443,12 +443,15 @@ async def test_invented_contact_is_never_used(w):
 
 
 async def test_similar_name_and_picture_text_do_not_count(w):
-    for text in ("SOC аналитик, писать @hr_kaspi_bank", "SOC аналитик, почта hr_kaspi@mail.kz",
-                 "SOC аналитик\n\n🖼 Текст с картинки:\nписать @hr_kaspi"):
-        w.ai.contact = "@hr_kaspi"
-        m = await w.vacancy("hr_kaspi", text=text)
-        info = await w.h.service.cached_info(m)
-        assert w.o.contact_of(m, info) is None, text
+    w.ai.contact, w.ai.old_analysis = "@hr_kaspi", True
+    m = await w.vacancy("hr_kaspi", text="SOC аналитик, писать @hr_kaspi_bank")
+    assert w.o.contact_of(m, await w.h.service.cached_info(m)) is None
+    m = await w.vacancy("hr_kaspi", text="SOC аналитик, почта hr_kaspi@mail.kz")
+    assert w.o.contact_of(m, await w.h.service.cached_info(m)).kind == "email"          # это почта, а не @имя
+    m = await w.vacancy("hr_kaspi", text="SOC аналитик\n\n🖼 Текст с картинки:\nписать @hr_kaspi")
+    assert w.o.contact_of(m, await w.h.service.cached_info(m)).kind == "picture"        # только показать владельцу
+    await w.o.build_pack()
+    assert not await w.o.drafts()
 
 
 @pytest.mark.parametrize("kind, why", [("bot", "бот"), ("deleted", "удалён"), ("channel", "канал"), ("me", "собственный"),
@@ -599,7 +602,7 @@ async def test_lost_connection(w):
 async def test_account_limited_stops_everything(w, error):
     await real(w)
     await w.ready(3)
-    await w.h.press(ADMIN, "otk:auto:on")
+    await w.h.press(ADMIN, "otk:auto:30")
     await w.send_all()
     w.account.fail = [error]
     await w.ticks(5)
@@ -659,7 +662,7 @@ async def test_closed_or_paid_chat_is_skipped_and_shown(w, error, why):
 async def test_stop_button_works_at_once(w):
     await real(w)
     await w.ready(3)
-    await w.h.press(ADMIN, "otk:auto:on")
+    await w.h.press(ADMIN, "otk:auto:30")
     await w.send_all()
     await w.ticks(1)
     await w.h.press(ADMIN, "otk:stop")
@@ -720,11 +723,12 @@ async def test_cancel_one_from_the_queue(w):
 
 
 # ---------- автомат ----------
-async def auto_on(w):
+async def auto_on(w, when="Через 30 минут"):
+    """Автомат включается выбором времени, после экрана с рисками."""
     await real(w)
     await w.h.press(ADMIN, "otk:auto")
     assert "Чем рискуете" in w.h.screen(ADMIN) and not w.o.opt.auto
-    await w.h.tap(ADMIN, "Понимаю риски")
+    await w.h.tap(ADMIN, when)
     assert w.o.opt.auto
 
 
@@ -775,16 +779,17 @@ async def test_auto_send_now(w):
     assert [s.to for s in w.account.sent] == ["hr_ten"]
 
 
-async def test_auto_at_most_three_a_day_within_common_limit(w):
+async def test_auto_uses_the_common_daily_limit(w):
+    """Отдельного лимита у автомата нет: только общий дневной."""
     await auto_on(w)
     w.clock.at(10, 1)
-    for i in range(6):
+    for i in range(7):
         await w.vacancy(f"hr_auto{i}", score=10)
     await w.ticks(60)
-    assert len(w.account.sent) == 3
+    assert len(w.account.sent) == 5
     w.clock.at(10, 1, days=1)
     await w.ticks(60)
-    assert len(w.account.sent) == 6
+    assert len(w.account.sent) == 7
 
 
 async def test_auto_respects_common_limit(w):
@@ -794,7 +799,7 @@ async def test_auto_respects_common_limit(w):
     await w.ready(1)
     await w.send_all()
     await w.ticks(2)
-    await w.h.press(ADMIN, "otk:auto:on")
+    await w.h.press(ADMIN, "otk:auto:30")
     await w.vacancy("hr_ten", score=10)
     await w.ticks(20)
     assert [s.to for s in w.account.sent] == ["hr_person0"] and "Автомат: отправлю" not in await w.told()
@@ -858,7 +863,7 @@ async def test_empty_about_asks_and_sends_nothing(w):
     await real(w)
     await w.db.set_about(ADMIN, "")
     m = await w.vacancy("hr_kaspi", score=10)
-    await w.h.press(ADMIN, "otk:auto:on")
+    await w.h.press(ADMIN, "otk:auto:30")
     assert not w.o.opt.auto and "Обо мне" in w.h.toast
     w.clock.at(18, 1)
     await w.ticks(3)
@@ -878,7 +883,8 @@ async def test_stranger_cannot_press_anything(w):
     stamp = w.o.cv.path("ru").read_bytes()
     shown = []
     buttons = ["otk:home", "otk:stop", "otk:resume", "otk:resume:ok", "otk:mode", "otk:mode:r", "otk:mode:t", "otk:auto",
-               "otk:auto:on", "otk:auto:off", "otk:hour", "otk:hour:9", "otk:lim", "otk:lim:10", "otk:pack", "otk:hand",
+               "otk:auto:on", "otk:auto:0", "otk:auto:5", "otk:auto:30", "otk:auto:off", "otk:score:8", "otk:mail", "otk:mail:test",
+               "otk:win:9-21", "otk:mlim:20", "otk:hour", "otk:hour:9", "otk:lim", "otk:lim:10", "otk:pack", "otk:hand",
                "otk:find", f"otk:all:{w.o.stamp(await w.o.shown())}:t", "otk:all:r", f"otk:new:{GROUP}:2", "cv:home", "cv:up:ru", "cv:see:ru", "cv:del:ru",
                "cv:delok:ru", "cv:as:ru", "n:otk:home"] + \
               [f"otk:{act}:{a.id}" for act in ("see", "edit", "del", "no", "now", "file", "done", "yes", "again", "lost", "re")] + \

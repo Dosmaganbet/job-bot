@@ -4,7 +4,9 @@
 подделает кнопку. Вся логика — в jobbot/outreach.py, здесь только экраны."""
 from __future__ import annotations
 
+import contextlib
 import logging
+import re
 import time
 from html import escape
 
@@ -17,18 +19,20 @@ from aiogram.types import CallbackQuery, FSInputFile, Message
 from ..ai import AIUnavailable
 from ..cv import CV_NAME, LANGS, MAX_BYTES, BadPdf
 from ..db import Application, Database, User
-from ..formatting import Contact
+from ..formatting import Contact, find_contact
 from ..outreach import (
-    AUTO_LIMIT,
-    AUTO_SCORE,
+    AUTO_SCORES,
     CONTACT_DAYS,
+    DELAYS,
     LIMIT_DEFAULT,
     LIMIT_MAX,
     LIMITED,
+    MAIL_MAX,
     PACK_SCORE,
-    SEND_FROM,
-    SEND_TO,
+    SENDABLE,
     UNSURE,
+    WINDOWS,
+    Found,
     NoText,
     Outreach,
     contact_label,
@@ -48,6 +52,12 @@ router.callback_query.filter(OWNER)
 
 TEXT = F.text & ~F.text.in_(kb.MENU_TEXTS) & ~F.text.startswith("/")
 HOURS = (9, 11, 13, 15, 17, 18, 19, 21)
+MAIL_LIMITS = (0, 3, 5, 10, 15, MAIL_MAX)
+DELAY_LABELS = {0: "⚡️ Сразу", 5: "⏱ Через 5 минут", 30: "🕰 Через 30 минут"}
+DELAY_SHORT = {0: "сразу", 5: "5 мин", 30: "30 мин"}
+STOPPED = "Отклики остановлены. Сначала нажмите «▶️ Снова включить»."
+# пароль приложения Google: 16 букв, обычно четырьмя группами
+APP_PASSWORD = re.compile(r"\s*[a-z]{4}(?:\s?[a-z]{4}){3}\s*", re.I)
 FLAGS = {"ru": "🇷🇺", "en": "🇬🇧"}
 OLD = "Этот отклик уже обработан."
 BACK = kb.btn("‹ Отклики", "otk:home")
@@ -81,23 +91,34 @@ async def home_view(o: Outreach) -> tuple[str, object]:
     lines = [f"{o.service.theme_for(me).garland}🚀 <b>Отклики от моего имени</b>", ""]
     if opt.stop:
         lines += [f"⛔️ <b>Остановлено:</b> {escape(opt.stop)}. Ничего не отправляю.", ""]
-    lines.append("🧪 <b>Тестовый режим:</b> отклики приходят вам в «Избранное», работодатели ничего не получают" if opt.test
-                 else "✅ <b>Отправляю работодателям</b> по-настоящему")
+    mail_too = " и на вашу же почту" if o.mail_on else ""
+    lines.append(f"🧪 <b>Тестовый режим:</b> отклики приходят вам в «Избранное»{mail_too}, работодатели ничего не получают"
+                 if opt.test else "✅ <b>Отправляю работодателям</b> по-настоящему")
     lines += o.account_lines()
+    lines.append(o.mail_line())
     gaps = o.missing(me)
     lines += [f"❗️ {text}" for text, _ in gaps]
-    lines += ["", f"📨 Сегодня отправлено: {await o.used_today()} из {opt.limit}" + (f" · в очереди {queue}" if queue else ""),
-              f"📬 Пачка: каждый день в {opt.hour:02d}:00, оценка от {PACK_SCORE}",
-              f"🤖 Автомат: {'включён' if opt.auto else 'выключен'}"]
+    start, end = o.window
+    today = f"Telegram {await o.used_today()} из {opt.limit}" + (
+        f", почта {await o.used_today('email')} из {opt.mail_limit}" if o.mail_on else "")
+    lines += ["", f"📨 Сегодня отправлено: {today}" + (f" · в очереди {queue}" if queue else ""),
+              f"🕕 Отправляю с {start}:00 до {end}:00, пачка в {opt.hour:02d}:00",
+              "🤖 Автомат: " + (f"включён, отправляет {DELAYS[opt.delay]}, оценка от {opt.auto_score}" if opt.auto else "выключен")]
+    if me and me.paused:
+        lines.append("⏸ Поиск на паузе: новые вакансии не ищу, поэтому и новых откликов нет. Включить можно в «🏠 Меню»")
     total = ready + queue
     rows = [[kb.btn(*b, kb.BLUE)] for _, b in gaps if b]
     if opt.stop:
         rows.append([kb.btn("▶️ Снова включить", "otk:resume", kb.GREEN)])
+    mail = kb.btn("✉️ Отправить пробное письмо себе", "otk:mail:test") if o.mailer.ready else \
+        kb.btn("✉️ Как подключить почту", "otk:mail")
     rows += [[kb.btn("📬 Готовые отклики" + (f" · {total}" if total else ""), "otk:pack", None if gaps else kb.BLUE)],
              [kb.btn(f"📇 Откликнуться самому · {hand}", "otk:hand")] if hand else [],
              [kb.btn("🧪 Тест: включён" if opt.test else "🧪 Тест: выключен", "otk:mode"),
-              kb.btn("🤖 Автомат: вкл" if opt.auto else "🤖 Автомат: выкл", "otk:auto", kb.GREEN if opt.auto else None)],
-             [kb.btn(f"🕕 Пачка в {opt.hour:02d}:00", "otk:hour"), kb.btn(f"🔢 До {opt.limit} в день", "otk:lim")],
+              kb.btn(f"🤖 Автомат: {DELAY_SHORT[opt.delay] if opt.auto else 'выкл'}", "otk:auto", kb.GREEN if opt.auto else None)],
+             [kb.btn(f"🕕 Часы: {start}–{end}", "otk:hour"),
+              kb.btn(f"🔢 Лимиты: {opt.limit} и {opt.mail_limit}" if o.mailer.ready else f"🔢 Лимит: {opt.limit}", "otk:lim")],
+             [mail],
              [kb.btn("📎 Моё резюме", "cv:home")] if o.cv.any() else [],      # нет файла — кнопка «Загрузить» уже сверху
              [o.stop_button()],
              [kb.btn("‹ Настройки", "go:settings"), kb.HOME]]
@@ -140,7 +161,9 @@ async def resume(call: CallbackQuery, outreach: Outreach) -> None:
 @router.callback_query(OWNER, F.data == "otk:mode")
 async def mode_open(call: CallbackQuery, outreach: Outreach) -> None:
     if outreach.opt.test:
-        text = ("🧪 <b>Тестовый режим включён</b>\n\nОтклики приходят вам в «Избранное» с пометкой, кому они ушли бы. "
+        where = ": из Telegram — в «Избранное», письма — на вашу же почту. В каждом есть пометка, кому он ушёл бы. " \
+            if outreach.mail_on else " в «Избранное» с пометкой, кому они ушли бы. "
+        text = (f"🧪 <b>Тестовый режим включён</b>\n\nОтклики приходят вам{where}"
                 "Паузы, лимит и часы работают как настоящие.\n\nПосмотрите несколько откликов: верны ли факты, открывается ли "
                 "файл. Когда всё нравится, включите настоящую отправку.\n\n⚠️ После этого отклики с вашим резюме будут "
                 "получать живые люди. Отозвать отправленное я не смогу.\n\n" + "\n".join(outreach.account_lines()))
@@ -160,50 +183,159 @@ async def mode_set(call: CallbackQuery, outreach: Outreach) -> None:
     await show(call, *await home_view(outreach), "🧪 Тестовый режим включён" if test else "✅ Теперь отклики уходят работодателям")
 
 
-@router.callback_query(OWNER, F.data == "otk:auto")
+@router.callback_query(OWNER, F.data.in_({"otk:auto", "otk:auto:on"}))
 async def auto_open(call: CallbackQuery, outreach: Outreach) -> None:
-    if outreach.opt.auto:
-        text = (f"🤖 <b>Автомат включён</b>\n\nБеру вакансии с оценкой {AUTO_SCORE}–10, не больше {AUTO_LIMIT} в день. "
-                "За 30 минут до отправки присылаю текст: не нажмёте «Отмена» — отклик уйдёт.")
-        rows = [[kb.btn("⏸ Выключить автомат", "otk:auto:off", kb.BLUE)]]
+    await show(call, *auto_view(outreach))
+
+
+def auto_view(o: Outreach) -> tuple[str, object]:
+    """Автомат: когда отправлять и с какой оценки. Включается выбором времени, готового ответа «по умолчанию» нет."""
+    opt = o.opt
+    start, end = o.window
+    limits = f"Telegram {opt.limit}" + (f", почта {opt.mail_limit}" if o.mail_on else "")
+    if opt.auto:
+        how = ("Вышла вакансия — отправляю отклик и присылаю вам отчёт." if not opt.delay else
+               "Сначала присылаю текст вам. Нажмёте «Отмена» — не уйдёт.")
+        text = (f"🤖 <b>Автомат включён</b>\n\n<b>Когда отправлять:</b> {DELAYS[opt.delay]}. {how}\n"
+                f"<b>С какой оценки:</b> от {opt.auto_score}.\n"
+                f"<b>Часы:</b> с {start}:00 до {end}:00. Вакансии, которые вышли ночью, уходят утром, лучшие — первыми.\n"
+                f"<b>Сколько:</b> до дневного лимита ({limits}).\n\nМожно выбрать другое время или оценку:")
     else:
-        text = (f"🤖 <b>Автомат: отклики без вашего нажатия</b>\n\nБерёт только оценку {AUTO_SCORE}–10 без признаков "
-                f"мошенничества, не больше {AUTO_LIMIT} в день. За 30 минут до отправки пришлёт вам текст с кнопкой «Отмена».\n\n"
+        text = ("🤖 <b>Автомат: отклики без вашего нажатия</b>\n\nВышла подходящая вакансия — AI сразу проверяет её, пишет короткое "
+                f"письмо, прикладывает резюме и отправляет в Telegram или на почту. Берёт оценку от {opt.auto_score} без признаков "
+                f"мошенничества, с {start}:00 до {end}:00, до дневного лимита ({limits}).\n\n"
+                "⚡️ <b>Сразу</b> — отклик уходит через минуту-две, вы получаете отчёт. Отменить нельзя.\n"
+                "⏱ <b>Через 5 или 30 минут</b> — сначала пришлю текст вам. Не нажмёте «Отмена» — уйдёт сам.\n\n"
                 "⚠️ <b>Чем рискуете</b>\n"
-                "• Не увидите сообщение за 30 минут — отклик уйдёт с той ошибкой, которую мог сделать AI.\n"
+                "• Отклик уйдёт с той ошибкой, которую мог сделать AI, если вы её не заметите.\n"
                 "• Ваше резюме с личными данными получит незнакомый человек. Мошенников отсеиваю, но не всех.\n"
                 "• На сообщения незнакомым могут пожаловаться, и Telegram ограничит ваш аккаунт.\n\n"
-                "Спокойнее — пачка: вы нажимаете «Отправить все» сами.")
-        rows = [[kb.btn("🤖 Понимаю риски, включить", "otk:auto:on", kb.RED)]]
-    await show(call, text, kb.markup(rows + [[outreach.stop_button()], [BACK]]))
+                "Согласны — выберите, когда отправлять, и автомат включится:")
+    delays = [kb.btn(f"{kb.mark(opt.auto and d == opt.delay)}{DELAY_LABELS[d]}", f"otk:auto:{d}",
+                     kb.GREEN if opt.auto and d == opt.delay else None) for d in DELAYS]
+    scores = [kb.btn(f"{kb.mark(n == opt.auto_score)}Оценка от {n}", f"otk:score:{n}",
+                     kb.GREEN if n == opt.auto_score else None) for n in AUTO_SCORES]
+    return text, kb.markup([[b] for b in delays] + [
+        scores, [kb.btn("⏸ Выключить автомат", "otk:auto:off", kb.BLUE)] if opt.auto else [], [o.stop_button()], [BACK]])
 
 
-@router.callback_query(OWNER, F.data.in_({"otk:auto:on", "otk:auto:off"}))
-async def auto_set(call: CallbackQuery, outreach: Outreach) -> None:
-    on = call.data.endswith(":on")
-    if on and outreach.opt.stop:
-        return await call.answer("Отклики остановлены. Сначала нажмите «▶️ Снова включить».", show_alert=True)
-    if on and (gaps := outreach.missing(await outreach.user())):
-        return await call.answer(f"Пока нельзя. {gaps[0][0]}."[:200], show_alert=True)
-    await outreach.set(auto=on)
-    toast = "🤖 Автомат включён"
-    if not on:
+@router.callback_query(OWNER, F.data.in_({f"otk:auto:{d}" for d in DELAYS} | {"otk:auto:off"}))
+async def auto_set(call: CallbackQuery, me: User, outreach: Outreach) -> None:
+    what = call.data.split(":")[2]
+    if what == "off":
+        await outreach.set(auto=False)
         n = 0
         for a in await outreach.queue():            # то, что автомат уже собрался отправить, тоже не уйдёт
             if a.mode == "auto":
                 n += await outreach.db.move_application(a.id, "approved", status="draft", send_at=0)
         toast = "Автомат выключен" + (f", {n} из очереди — в черновиках" if n else "")
-    await show(call, *await home_view(outreach), toast)
+        return await show(call, *await home_view(outreach), toast)
+    if outreach.opt.stop:
+        return await call.answer(STOPPED, show_alert=True)
+    if gaps := outreach.missing(me):
+        return await call.answer(f"Пока нельзя. {gaps[0][0]}."[:200], show_alert=True)
+    if not me.profile:
+        return await call.answer("Сначала опишите в «🎯 Мой поиск», какую работу ищете: без этого AI не ставит вакансиям оценку.",
+                                 show_alert=True)
+    await outreach.set(auto=True, delay=int(what))
+    outreach.notice()                               # подходящее могло выйти раньше: смотрим не откладывая
+    test = " Пока включён тест, всё приходит вам." if outreach.opt.test else ""
+    await show(call, *await home_view(outreach), f"🤖 Автомат включён, отправляю {DELAYS[int(what)]}.{test}")
 
 
-# ---------- время и лимит ----------
+@router.callback_query(OWNER, F.data.in_({f"otk:score:{n}" for n in AUTO_SCORES}))
+async def score_set(call: CallbackQuery, outreach: Outreach) -> None:
+    await outreach.set(auto_score=app_id(call))
+    outreach.notice()
+    await show(call, *auto_view(outreach), "Сохранил")
+
+
+# ---------- почта ----------
+def mail_view(o: Outreach) -> tuple[str, object]:
+    if o.mailer.ready:
+        text = (f"✉️ <b>Отклики на почту</b>\n\n{o.mail_line()}\n\nЕсли в вакансии есть почта, отправляю письмо с вашего адреса и "
+                "прикладываю резюме. Есть и почта, и Telegram — пишу только на почту. Входящие письма я не читаю.")
+        first = kb.btn("✉️ Отправить пробное письмо себе", "otk:mail:test", kb.BLUE)
+    else:
+        problem = f"❗️ {escape(o.mailer.problem[:1].upper() + o.mailer.problem[1:])}.\n\n" if o.mailer.problem else ""
+        text = ("✉️ <b>Как подключить почту</b>\n\n" + problem +
+                "Нужен пароль приложения Google: 16 букв вместо вашего обычного пароля. Я через него только отправляю письма.\n\n"
+                "1. Включите двухэтапную проверку, без неё Google пароль не даст: https://myaccount.google.com/signinoptions/twosv\n"
+                "2. Откройте https://myaccount.google.com/apppasswords, впишите название <code>job-bot</code> и нажмите «Создать». "
+                "Скопируйте 16 букв.\n"
+                "3. На ноутбуке откройте <code>D:\\job-bot\\.env</code> в Блокноте и допишите в конец две строки, со своим адресом и "
+                "своими буквами:\n<code>GMAIL_ADDRESS=ivan@gmail.com\nGMAIL_APP_PASSWORD=abcd efgh ijkl mnop</code>\n"
+                "4. Сохраните файл и дважды щёлкните <code>update-server.bat</code>.\n"
+                "5. Через минуту я напишу, что почта подключена.\n\n"
+                "🔒 С этими буквами можно войти в вашу почту. Никому их не отправляйте, и мне сюда тоже. Отменить их можно в любой "
+                "момент на той же странице.")
+        first = kb.url_btn("🔗 Открыть пароли приложений", "https://myaccount.google.com/apppasswords")
+    return text, kb.markup([[first], [o.stop_button()], [BACK]])
+
+
+@router.callback_query(OWNER, F.data == "otk:mail")
+async def mail_open(call: CallbackQuery, state: FSMContext, outreach: Outreach) -> None:
+    await state.clear()
+    await show(call, *mail_view(outreach))
+
+
+@router.callback_query(OWNER, F.data == "otk:mail:test")
+async def mail_test(call: CallbackQuery, outreach: Outreach) -> None:
+    """«Отправить пробное письмо себе»: сразу видно, работает ли почта и как выглядит письмо."""
+    if not outreach.mailer.ready:
+        return await show(call, *mail_view(outreach))
+    if outreach.probing:
+        return await call.answer("Уже отправляю, подождите немного.")
+    outreach.probing = True
+    try:
+        await call.answer("✉️ Отправляю пробное письмо…")
+        text = await outreach.probe()
+    finally:
+        outreach.probing = False
+    await call.message.answer(text, reply_markup=kb.markup([[outreach.stop_button()], [BACK]]))
+
+
+async def is_app_password(message: Message, state: FSMContext, outreach: Outreach) -> bool:
+    """Владелец прислал пароль приложения в чат. Почта и так работает или бот ждёт другой ответ — это просто слова."""
+    text = message.text or ""
+    if re.search(r"GMAIL_APP_PASSWORD\s*=\s*\S", text, re.I):
+        return True
+    needed = not outreach.mailer.ready or outreach.opt.mail_stop == "password"
+    return needed and APP_PASSWORD.fullmatch(text) is not None and await state.get_state() is None
+
+
+@router.message(OWNER, F.text, is_app_password)
+async def password_in_chat(message: Message) -> None:
+    """Удаляем, чтобы пароль не остался в переписке. Иначе он ушёл бы в AI: любой текст бот считает описанием поиска."""
+    with contextlib.suppress(TelegramAPIError):
+        await message.delete()
+    await message.answer("🔒 Похоже, это пароль приложения Google. Я удалил сообщение и нигде его не сохранил.\n\nВпишите его в файл "
+                         "<code>D:\\job-bot\\.env</code> на ноутбуке, в строку <code>GMAIL_APP_PASSWORD=</code>.",
+                         reply_markup=kb.markup([[kb.btn("✉️ Как подключить почту", "otk:mail")]]))
+
+
+# ---------- время и лимиты ----------
 @router.callback_query(OWNER, F.data == "otk:hour")
 async def hour_open(call: CallbackQuery, outreach: Outreach) -> None:
-    now = outreach.opt.hour
+    await show(call, *hour_view(outreach))
+
+
+def hour_view(o: Outreach) -> tuple[str, object]:
+    now = o.opt.hour
+    windows = [kb.btn(f"{kb.mark(key == o.opt.hours)}Отправлять {a}:00–{b}:00", f"otk:win:{key}",
+                      kb.GREEN if key == o.opt.hours else None) for key, (a, b) in WINDOWS.items()]
     buttons = [kb.btn(f"{kb.mark(h == now)}{h:02d}:00", f"otk:hour:{h}", kb.GREEN if h == now else None) for h in HOURS]
-    await show(call, "🕕 <b>Во сколько присылать пачку?</b>\n\nОтправляю работодателям только с "
-                     f"{SEND_FROM}:00 до {SEND_TO}:00. Одобрите позже — отклики уйдут утром.",
-               kb.markup(kb.grid(buttons, 4) + [[outreach.stop_button()], [BACK]]))
+    return ("🕕 <b>Часы</b>\n\n<b>Часы отправки.</b> Работодателям пишу только в это время, по Астане. Вакансии, которые вышли ночью, "
+            "уходят утром, лучшие — первыми.\n\n<b>Когда присылать вам пачку.</b> Это готовые отклики, которые ждут кнопки «Отправить "
+            f"все». Сейчас — в {now:02d}:00.",
+            kb.markup([[b] for b in windows] + kb.grid(buttons, 4) + [[o.stop_button()], [BACK]]))
+
+
+@router.callback_query(OWNER, F.data.in_({f"otk:win:{key}" for key in WINDOWS}))
+async def window_set(call: CallbackQuery, outreach: Outreach) -> None:
+    await outreach.set(hours=call.data.split(":")[2])
+    outreach.notice()
+    await show(call, *hour_view(outreach), "Сохранил")
 
 
 @router.callback_query(OWNER, F.data.startswith("otk:hour:"))
@@ -212,17 +344,25 @@ async def hour_set(call: CallbackQuery, outreach: Outreach) -> None:
     if hour not in HOURS:
         return await call.answer()
     await outreach.set_hour(hour)
-    await show(call, *await home_view(outreach), "Сохранил")
+    await show(call, *hour_view(outreach), "Сохранил")
 
 
 @router.callback_query(OWNER, F.data == "otk:lim")
 async def limit_open(call: CallbackQuery, outreach: Outreach) -> None:
-    now = outreach.opt.limit
-    buttons = [kb.btn(f"{kb.mark(n == now)}{n}", f"otk:lim:{n}", kb.GREEN if n == now else None)
-               for n in range(1, LIMIT_MAX + 1)]
-    await show(call, "🔢 <b>Сколько откликов в день?</b>\n\nЭто общий лимит: пачка, автомат и кнопка под вакансией вместе. "
-                     f"Спокойное число — до {LIMIT_DEFAULT}. Чем больше сообщений незнакомым людям, тем выше риск, что "
-                     "Telegram ограничит аккаунт.", kb.markup(kb.grid(buttons, 5) + [[outreach.stop_button()], [BACK]]))
+    await show(call, *limit_view(outreach))
+
+
+def limit_view(o: Outreach) -> tuple[str, object]:
+    tg, mail = o.opt.limit, o.opt.mail_limit
+    chats = [kb.btn(f"{kb.mark(n == tg)}{n}", f"otk:lim:{n}", kb.GREEN if n == tg else None) for n in range(1, LIMIT_MAX + 1)]
+    mails = [kb.btn(f"{kb.mark(n == mail)}✉️ {n or 'выкл'}", f"otk:mlim:{n}", kb.GREEN if n == mail else None) for n in MAIL_LIMITS]
+    text = ("🔢 <b>Сколько откликов в день?</b>\n\nЛимит общий для пачки, автомата и кнопки под вакансией.\n\n"
+            f"💬 <b>Telegram: {tg}.</b> Спокойное число — до {LIMIT_DEFAULT}. Чем больше сообщений незнакомым людям, тем выше риск, что "
+            "Telegram ограничит аккаунт.")
+    if o.mailer.ready:
+        text += (f"\n✉️ <b>Почта: {mail or 'выключена'}.</b> Лимит отдельный, можно до {MAIL_MAX}.\n\n"
+                 "Числа без значка — Telegram, с ✉️ — почта.")
+    return text, kb.markup(kb.grid(chats, 5) + (kb.grid(mails, 3) if o.mailer.ready else []) + [[o.stop_button()], [BACK]])
 
 
 @router.callback_query(OWNER, F.data.startswith("otk:lim:"))
@@ -231,7 +371,15 @@ async def limit_set(call: CallbackQuery, outreach: Outreach) -> None:
     if not 1 <= n <= LIMIT_MAX:
         return await call.answer()
     await outreach.set(limit=n)
-    await show(call, *await home_view(outreach), "Сохранил")
+    outreach.notice()
+    await show(call, *limit_view(outreach), "Сохранил")
+
+
+@router.callback_query(OWNER, F.data.in_({f"otk:mlim:{n}" for n in MAIL_LIMITS}))
+async def mail_limit_set(call: CallbackQuery, outreach: Outreach) -> None:
+    await outreach.set(mail_limit=app_id(call))
+    outreach.notice()
+    await show(call, *limit_view(outreach), "Сохранил")
 
 
 # ---------- списки ----------
@@ -261,7 +409,7 @@ async def show_gaps(call: CallbackQuery, outreach: Outreach, me: User) -> bool:
 @router.callback_query(OWNER, F.data == "otk:find")
 async def find_now(call: CallbackQuery, me: User, outreach: Outreach) -> None:
     if outreach.opt.stop:
-        return await call.answer("Отклики остановлены. Сначала нажмите «▶️ Снова включить».", show_alert=True)
+        return await call.answer(STOPPED, show_alert=True)
     if await show_gaps(call, outreach, me):
         return
     wait = await show(call, "🔎 <b>Подбираю вакансии и пишу отклики…</b>\n\nОбычно одна-две минуты.",
@@ -272,8 +420,9 @@ async def find_now(call: CallbackQuery, me: User, outreach: Outreach) -> None:
     elif hand:
         text, markup = await outreach.hand_view()
     else:
+        auto = f" Вакансии с оценкой от {outreach.opt.auto_score} автомат отправляет сам." if outreach.auto_on() else ""
         text = ("🔎 <b>Пока ничего не нашёл</b>\n\nНужны вакансии с оценкой от "
-                f"{PACK_SCORE}, не старше 3 дней, с контактом в тексте." if done else f"🔎 {AI_BUSY}")
+                f"{PACK_SCORE}, не старше 3 дней, с контактом в тексте.{auto}" if done else f"🔎 {AI_BUSY}")
         markup = kb.markup([[kb.btn("🎯 Мой поиск", "s:home")], [outreach.stop_button()], [BACK]])
     await replace(wait, text, markup)
 
@@ -291,7 +440,8 @@ async def send_all(call: CallbackQuery, outreach: Outreach) -> None:
         ok, bad = ok + (not why), why or bad
     if not ok:
         return await call.answer((bad or "Отправлять нечего.")[:200], show_alert=True)
-    toast = f"🚀 В очереди: {ok}. {await outreach.eta()}"
+    kinds = [kind for kind in SENDABLE if any(a.kind == kind for a in items)]
+    toast = f"🚀 В очереди: {ok}. {await outreach.eta(kinds[0])}"
     await show(call, *await outreach.pack_view(), toast[:200])
 
 
@@ -302,40 +452,45 @@ STATUS = {"approved": "⏳ <b>В очереди на отправку</b>", "sen
 
 
 async def one_view(o: Outreach, a: Application) -> tuple[str, object]:
-    direct = a.kind == "telegram"
+    direct, mail = o.direct(a), a.kind == "email"
     unsure = a.status == "sending" and a.note == UNSURE
     head = "❓ <b>Не знаю, ушёл ли отклик</b>" if unsure else STATUS[a.status]
     if a.status == "sent" and a.test:
-        head = "🧪 <b>Тест: лежит у вас в «Избранном»</b>"
-    lines = [head, f"<i>{escape(a.title)}</i>", "", f"✉️ Кому: {escape(contact_label(a))}", o.cv_line(a.lang)]
+        head = f"🧪 <b>Тест: {o.test_place(a)}</b>"
+    lines = [head, f"<i>{escape(a.title)}</i>", "", f"✉️ Кому: {escape(contact_label(a))}"]
+    if mail and a.subject:
+        lines.append(f"Тема: {escape(a.subject)}")
+    lines.append(o.cv_line(a.lang))
+    if a.manual:
+        lines.append(f"✋ {escape(a.manual[:1].upper() + a.manual[1:])}")
     if a.note and not unsure:
         lines.append(f"❗️ {escape(a.note[:1].upper() + a.note[1:])}")
-    own = not direct or a.status == "error"         # откликается владелец: текст копируется нажатием
+    own = a.status == "error" or a.status == "draft" and not direct      # откликается владелец: текст копируется нажатием
     if a.text:
         lines += ["", f"<code>{escape(a.text)}</code>" if own else f"<blockquote>{escape(a.text)}</blockquote>"]
     file = kb.btn("📎 Открыть файл", f"otk:file:{a.id}")
     if own:
-        rows = [[kb.contact_button(Contact(a.kind, a.contact, contact_label(a)))], [file]]
+        contact = find_contact(a.contact) if a.kind == "picture" else Contact(a.kind, a.contact, contact_label(a))
+        rows = [[b] if (b := kb.contact_button(contact)) else [], [file]]
         if a.status == "draft":
             lines += ["", "Нажмите на текст, чтобы скопировать, и приложите файл резюме."]
             rows.append([kb.btn("✅ Я откликнулся", f"otk:done:{a.id}", kb.GREEN), kb.btn("❌ Убрать", f"otk:del:{a.id}")])
     elif a.status == "draft":
         if o.opt.test:
-            lines += ["", "🧪 <i>Тестовый режим: уйдёт вам в «Избранное».</i>"]
+            lines += ["", f"🧪 <i>Тестовый режим: {'уйдёт на вашу же почту' if mail else 'уйдёт вам в «Избранное»'}.</i>"]
         rows = [[o.send_button("🚀 Отправить", f"otk:go:{a.id}")],
                 [kb.btn("✏️ Изменить", f"otk:edit:{a.id}"), kb.btn("🔁 Другой вариант", f"otk:re:{a.id}")],
                 [file, kb.btn("❌ Убрать", f"otk:del:{a.id}")]]
     elif a.status == "approved":
-        lines += ["", await o.eta() if a.send_at <= o.now() else f"🤖 Автомат отправит в {o.clock_text(a.send_at)}."]
+        lines += ["", await o.eta(a.kind) if a.send_at <= o.now() else f"🤖 Автомат отправит в {o.clock_text(a.send_at)}."]
         rows = [[kb.btn("❌ Не отправлять", f"otk:no:{a.id}", kb.RED)] +
                 ([kb.btn("🚀 Отправить сейчас", f"otk:now:{a.id}", kb.GREEN)] if a.send_at > o.now() else []), [file]]
     elif unsure:
-        rows = [[kb.url_btn("💬 Открыть чат", f"https://t.me/{a.contact}")] if not a.test else [],
-                [kb.btn("✅ Да, ушёл", f"otk:yes:{a.id}", kb.GREEN)],
+        rows = [o.look_button(a), [kb.btn("✅ Да, ушёл", f"otk:yes:{a.id}", kb.GREEN)],
                 [kb.btn("🔁 Нет, отправить", f"otk:again:{a.id}"), kb.btn("❌ Нет, и не надо", f"otk:lost:{a.id}")]]
     else:
         rows = []
-    back = kb.btn("‹ Готовые отклики", "otk:pack") if direct else kb.btn("‹ К списку", "otk:hand")
+    back = kb.btn("‹ К списку", "otk:hand") if a.status == "draft" and not direct else kb.btn("‹ Готовые отклики", "otk:pack")
     return "\n".join(lines), kb.markup(rows + [[o.stop_button()], [back]])
 
 
@@ -366,7 +521,7 @@ async def one_drop(call: CallbackQuery, db: Database, outreach: Outreach) -> Non
     a = await mine(call, db)
     if a is None or not await db.move_application(a.id, "draft", status="cancelled", note="вы убрали"):
         return await call.answer(OLD, show_alert=True)
-    await show(call, *await (outreach.pack_view() if a.kind == "telegram" else outreach.hand_view()), "Убрал")
+    await show(call, *await (outreach.pack_view() if outreach.direct(a) else outreach.hand_view()), "Убрал")
 
 
 @router.callback_query(OWNER, F.data.startswith("otk:no:"))
@@ -387,11 +542,11 @@ async def one_cancel(call: CallbackQuery, db: Database, outreach: Outreach) -> N
 async def one_now(call: CallbackQuery, db: Database, outreach: Outreach) -> None:
     a = await mine(call, db)
     if outreach.opt.stop:
-        return await call.answer("Отклики остановлены. Сначала нажмите «▶️ Снова включить».", show_alert=True)
-    waiting = ("approved", "draft") if a and a.mode == "auto" else "approved"
+        return await call.answer(STOPPED, show_alert=True)
+    waiting = ("approved", "draft") if a and a.mode == "auto" and outreach.direct(a) else "approved"
     if a is None or not await db.move_application(a.id, waiting, status="approved", send_at=outreach.now()):
         return await call.answer(OLD, show_alert=True)
-    await show(call, *await one_view(outreach, await db.get_application(a.id)), "🚀 Не жду 30 минут")
+    await show(call, *await one_view(outreach, await db.get_application(a.id)), "🚀 Отправляю, не жду")
 
 
 @router.callback_query(OWNER, F.data.startswith("otk:file:"))
@@ -407,7 +562,7 @@ async def one_file(call: CallbackQuery, db: Database, outreach: Outreach) -> Non
 
 @router.callback_query(OWNER, F.data.startswith("otk:done:"))
 async def one_done(call: CallbackQuery, db: Database, outreach: Outreach) -> None:
-    """Почта, телефон, сайт: владелец откликнулся сам."""
+    """Сюда бот сам не пишет: владелец откликнулся сам."""
     a = await mine(call, db)
     if a is None or not await db.move_application(a.id, "draft", status="cancelled", note="вы откликнулись сами"):
         return await call.answer(OLD, show_alert=True)
@@ -427,13 +582,13 @@ async def unsure_answer(call: CallbackQuery, db: Database, outreach: Outreach) -
         toast = "Записал: отправлен"
     elif what == "again":
         if outreach.opt.stop:
-            return await call.answer("Отклики остановлены. Сначала нажмите «▶️ Снова включить».", show_alert=True)
+            return await call.answer(STOPPED, show_alert=True)
         # sent_at не обнуляем: владелец мог ошибиться, поэтому в дневной лимит эта попытка всё равно входит
         await db.move_application(a.id, "sending", status="approved", note="", tries=0, send_at=outreach.now())
         toast = "🔁 Поставил в очередь ещё раз"
     else:
         await db.move_application(a.id, "sending", status="cancelled", note="не ушёл")
-        toast = f"Хорошо. На всякий случай {CONTACT_DAYS} дней этому человеку не пишу" if a.maybe_at else "Хорошо, не отправляю"
+        toast = f"Хорошо. На всякий случай {CONTACT_DAYS} дней сюда не пишу" if a.maybe_at else "Хорошо, не отправляю"
     await show(call, *await one_view(outreach, await db.get_application(a.id)), toast)
 
 
@@ -468,11 +623,11 @@ async def edit_text(message: Message, state: FSMContext, db: Database, outreach:
     await message.answer(text, reply_markup=markup)
 
 
-async def write(call: CallbackQuery, outreach: Outreach, me: User, m, again: bool = False) -> tuple[str, str] | None:
-    """Текст от AI; не вышло — объясняем и возвращаем None."""
+async def ask_ai(call: CallbackQuery, job):
+    """Текст от AI (job — что именно сделать); не вышло — объясняем и возвращаем None."""
     await typing(call.message)
     try:
-        return await outreach.write(me, m, again)
+        return await job
     except NoText as e:
         await call.message.answer(f"😕 AI написал текст, который нельзя отправлять ({escape(str(e))}). Попробуйте ещё раз или "
                                   "напишите свой.")
@@ -491,7 +646,7 @@ async def rewrite(call: CallbackQuery, db: Database, me: User, outreach: Outreac
         return
     if not ai_allowed(me.id):
         return await call.answer(f"На сегодня хватит: {AI_PER_DAY} запросов к AI в день.", show_alert=True)
-    got = await write(call, outreach, me, m, again=True)
+    got = await ask_ai(call, outreach.write(me, m, a.title, again=True))
     if got:
         await db.move_application(a.id, "draft", text=got[0], lang=got[1])
     await show(call, *await one_view(outreach, await db.get_application(a.id)), "Другой вариант" if got else None)
@@ -514,18 +669,18 @@ async def card_apply(call: CallbackQuery, db: Database, me: User, service: Vacan
             await call.message.answer(text, reply_markup=markup)
             return
     info = await service.cached_info(m, me)
-    got = outreach.contact_of(m, info)
+    to = outreach.contact_of(m, info)
     why = ""
     if outreach.opt.stop:
         why = "Отклики остановлены. Включить снова: «🏠 Меню» → «🚀 Отклики»."
-    elif not got or got[0] != "telegram":
-        why = "В тексте вакансии нет @имени работодателя, поэтому сам написать не могу. Откликнитесь вручную."
+    elif to is None or to.kind not in SENDABLE:
+        why = "В тексте вакансии нет @имени или почты работодателя, поэтому сам написать не могу. Откликнитесь вручную."
     elif info.scam:
         why = "Похоже на мошенничество, поэтому резюме не отправляю. Если уверены в вакансии, напишите сами."
     elif await db.is_applied(me.id, chat_id, message_id):
         why = "На эту вакансию вы уже откликнулись."
-    elif await outreach.was_contacted(got[1], 0, outreach.opt.test):
-        why = f"@{got[1]} уже получал ваш отклик за последние {CONTACT_DAYS} дней."
+    elif await outreach.was_contacted(to.contact, 0, outreach.opt.test):
+        why = f"{contact_label(to)} уже получал ваш отклик за последние {CONTACT_DAYS} дней."
     if why:
         return await call.answer(why[:200], show_alert=True)
     if await show_gaps(call, outreach, me):
@@ -533,17 +688,13 @@ async def card_apply(call: CallbackQuery, db: Database, me: User, service: Vacan
     if not ai_allowed(me.id):
         return await call.answer(f"На сегодня хватит: {AI_PER_DAY} запросов к AI в день.", show_alert=True)
     await call.answer("✍️ Пишу отклик…")
-    if bad := await outreach.person_problem(got[1]):
-        await call.message.answer(f"😕 Сам написать не могу: @{escape(got[1])} — {escape(bad)}.")
+    if to.kind == "telegram" and (bad := await outreach.person_problem(to.contact)):
+        await call.message.answer(f"😕 Сам написать не могу: @{escape(to.contact)} — {escape(bad)}.")
         return
     if outreach.opt.stop:                           # остановили или Telegram ограничил аккаунт
         return
-    made = await write(call, outreach, me, m)
-    if not made:
-        return
     score = info.scores.get(me.id, (None, ""))[0]
-    a = await db.add_application(m, me.id, title=await service.title_of(m), kind="telegram", contact=got[1], text=made[0],
-                                 lang=made[1], score=score, mode="card", test=int(outreach.opt.test))
+    a = await ask_ai(call, outreach.draft(me, Found(m, to.kind, to.contact, score, await service.title_of(m), to.manual), "card"))
     if a:                                           # None — нажали кнопку дважды, отклик уже показан
         text, markup = await one_view(outreach, a)
         await call.message.answer(text, reply_markup=markup)

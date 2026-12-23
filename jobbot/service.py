@@ -24,7 +24,6 @@ from .db import Database, StoredMessage, User, is_feed, now
 from .filters import UserFilter, text_line
 from .formatting import Brief, brief, clean_title, find_contact, first_line, message_link, render_vacancy
 from .presets import geo_ok, place_ids
-from .reply import original, telegram_names
 from .salary import fmt_kzt, median_kzt, salary_of
 from .sender import Outgoing, Sender
 from .textutil import Fingerprint, dedup_key, fingerprint, near_duplicate, tokenize
@@ -170,6 +169,7 @@ class VacancyService:
         self._feed_locks: dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
         self._lines: dict[int, tuple[str, set[str]]] = {}    # текст вакансии -> (слова, города)
         self.admin_username = ""       # чтобы дать людям ссылку на админа
+        self.outreach = None           # отклики от имени владельца (outreach.py), подключаются при запуске
 
     @property
     def ai_on(self) -> bool:
@@ -450,9 +450,9 @@ class VacancyService:
         ref = (user.id, m.chat_id, m.message_id)
         contact = find_contact(info.contact if info else "")
         applied = await self.db.is_applied(*ref)
-        # «🚀 Откликнуться» — только владельцу и только если @имя написал автор вакансии, а не придумал AI
-        send = user.id == self.admin_id and self.ai_on and not applied and contact is not None and \
-            contact.kind == "telegram" and contact.value.lower() in telegram_names(original(m.text))
+        # «🚀 Откликнуться» — только владельцу и только если @имя или почту написал автор вакансии, а не придумал AI
+        send = user.id == self.admin_id and self.ai_on and not applied and self.outreach is not None and \
+            self.outreach.can_send(m, info)
         kb = vacancy_kb(link, m.chat_id, m.message_id, draft=self.ai_on, saved=await self.db.is_saved(*ref),
                         applied=applied, contact=contact, nav=nav, send=send)
         return text, kb, link
@@ -530,6 +530,8 @@ class VacancyService:
         if backlog:   # AI проверяем только то, что реально может быть отправлено
             matches = {uid: items[-self.max_backlog * 2:] for uid, items in matches.items()}
         infos = await self._ai_for(matches, users, BACKLOG_AI_BUDGET if backlog else None)
+        if self.outreach is not None and matches.get(self.admin_id):
+            self.outreach.notice()                  # автомат владельца смотрит новую вакансию сразу
         total = 0
         for uid, items in matches.items():
             user = users.get(uid)

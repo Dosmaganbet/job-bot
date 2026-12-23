@@ -38,6 +38,13 @@ def truncate(text: str, limit: int = MAX_TEXT) -> str:
     return cut.rstrip() + " …"
 
 
+def one_line(text: str, limit: int = 150) -> str:
+    """Одна строка без служебных знаков. Для темы письма это ещё и защита: перенос строки в ней мог бы добавить
+    чужих получателей."""
+    text = " ".join("".join(ch if ch.isprintable() else " " for ch in text).split())
+    return text if len(text) <= limit else text[:limit - 1].rsplit(" ", 1)[0].rstrip(" ,;:-") + "…"
+
+
 def highlight(text: str, spans: list[tuple[int, int]]) -> str:
     """Экранирует HTML и выделяет найденные места жирным."""
     out, pos = [], 0
@@ -216,6 +223,9 @@ class Contact:
 
 _TG = re.compile(r"(?:https?://)?(?:t|telegram)\.me/([A-Za-z][A-Za-z0-9_]{4,31})\b(?!/)|(?<![\w.@/])@([A-Za-z][A-Za-z0-9_]{4,31})\b")
 _EMAIL = re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]*\w")
+# Строгий адрес, на который можно отправлять: только латиница, без пробелов, кавычек, запятых и скобок
+ADDRESS = re.compile(r"[A-Za-z0-9_%+-]+(?:\.[A-Za-z0-9_%+-]+)*@"
+                     r"(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,24}")
 _URL = re.compile(r"https?://[^\s<>\"']+", re.I)
 _PHONE = re.compile(r"(?:\+7|\b8)[\s(-]*\d{3}[\s)-]*\d{3}[\s-]*\d{2}[\s-]*\d{2}\b")
 

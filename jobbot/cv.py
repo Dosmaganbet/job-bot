@@ -8,6 +8,8 @@ import os
 from pathlib import Path
 
 CV_NAME = "Doskhan_Dosmaganbet_CV.pdf"      # это имя файла видит работодатель
+FULL_NAME = {"ru": "Досхан Досмаганбет", "en": "Doskhan Dosmaganbet"}      # в теме письма и в поле «От кого»
+FIRST_NAME = {"ru": "Досхан", "en": "Doskhan"}                              # «Меня зовут …»
 MAX_BYTES = 10 * 1024 * 1024
 LANGS = {"ru": "русское", "en": "английское"}
 

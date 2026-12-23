@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -32,6 +32,9 @@ class Settings:
     gemini_model: str = ""
     ai_min_score: int = 5         # от 0 до 10: ниже — вакансия не присылается тем, у кого есть профиль
     ai_daily_limit: int = 900     # запросов в день на каждый сервис (запас под бесплатный лимит)
+    # ---- почта владельца (необязательно: без неё отклики уходят только в Telegram) ----
+    gmail_address: str = ""
+    gmail_app_password: str = field(default="", repr=False)      # пароль приложения Google, а не от самой почты
     # ---- доступ ----
     access_mode: str = "invite"   # invite — по приглашениям, open — любой, кто нажал Start
     max_users: int = 300
@@ -62,8 +65,10 @@ class Settings:
 
     def secrets(self) -> list[str]:
         """Значения, которые нельзя показывать в логах."""
+        mail = self.gmail_app_password
+        spaced = " ".join(mail[i:i + 4] for i in range(0, len(mail), 4))      # так пароль показывает Google
         return [s for s in (self.bot_token, self.api_hash, self.groq_api_key, self.gemini_api_key,
-                            self.healthcheck_url) if s]
+                            self.healthcheck_url, mail, spaced) if s]
 
 
 def _int(name: str, default: int | None = None) -> int:
@@ -117,6 +122,8 @@ def load_settings(require_bot: bool = True) -> Settings:
         gemini_api_key=_str("GEMINI_API_KEY"),
         groq_model=_str("GROQ_MODEL"),
         gemini_model=_str("GEMINI_MODEL"),
+        gmail_address=_str("GMAIL_ADDRESS"),
+        gmail_app_password="".join(_str("GMAIL_APP_PASSWORD").split()),
         ai_min_score=min(10, max(0, _int("AI_MIN_SCORE", 5))),
         ai_daily_limit=max(1, _int("AI_DAILY_LIMIT", 900)),
         access_mode=_access_mode(),

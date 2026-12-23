@@ -164,7 +164,7 @@ CREATE TABLE IF NOT EXISTS outreach (
     message_id INTEGER NOT NULL,
     text_hash  TEXT NOT NULL,
     title      TEXT NOT NULL DEFAULT '',
-    kind       TEXT NOT NULL,                 -- telegram — отправит бот; email / phone / link — только показать
+    kind       TEXT NOT NULL,                 -- telegram / email — отправит бот; phone / link / picture — только показать
     contact    TEXT NOT NULL,                 -- @имя без @ и в нижнем регистре, почта, телефон или ссылка
     text       TEXT NOT NULL DEFAULT '',      -- текст отклика
     lang       TEXT NOT NULL DEFAULT 'ru',    -- язык вакансии: ru / kk / en (какое резюме приложить)
@@ -232,6 +232,10 @@ MIGRATIONS = {
         # когда настоящая отправка оборвалась и осталось неясно, дошла ли она. Не стирается, даже если владелец
         # ответил «не ушёл»: он мог ошибиться, а писать человеку второй раз нельзя
         "maybe_at": "INTEGER NOT NULL DEFAULT 0",
+        # --- почта и быстрый автомат ---
+        "subject": "TEXT NOT NULL DEFAULT ''",       # тема письма (только для почты)
+        "manual": "TEXT NOT NULL DEFAULT ''",        # почему отправить должен сам владелец: особая тема письма и т.п.
+        "warned_at": "INTEGER NOT NULL DEFAULT 0",   # когда владелец увидел текст автомата (0 — ушло сразу, без показа)
     },
 }
 
@@ -345,6 +349,9 @@ class Application:
     updated_at: int
     sent_at: int
     maybe_at: int = 0
+    subject: str = ""
+    manual: str = ""
+    warned_at: int = 0
 
 
 APPLICATION_FIELDS = tuple(f.name for f in fields(Application))
@@ -376,7 +383,7 @@ class Database:
         await self.conn.execute("PRAGMA journal_mode = WAL")
         before = {r["name"] for r in await self._all("SELECT name FROM sqlite_master WHERE type = 'table'")}
         await self.conn.executescript(SCHEMA)
-        await self._migrate(new_tables="users" in before and "outreach" not in before)
+        await self._migrate(before)
         await self.conn.commit()
 
     async def _backup_before_upgrade(self) -> None:
@@ -391,18 +398,19 @@ class Database:
             dest.chmod(0o600)                  # в базе личные данные — другим пользователям сервера не видно
         log.info("База обновляется до новой версии, копия прежней — %s", dest.name)
 
-    async def _migrate(self, new_tables: bool = False) -> None:
+    async def _migrate(self, before: set[str]) -> None:
+        """before — какие таблицы были до обновления. Меняется структура — сначала копия базы рядом."""
         added = set()
-        have_users = {r["name"] for r in await self._all("PRAGMA table_info(users)")}
-        if new_tables or not set(MIGRATIONS["users"]) <= have_users:
+        have = {t: {r["name"] for r in await self._all(f"PRAGMA table_info({t})")} for t in MIGRATIONS}
+        outdated = any(t in before and not set(cols) <= have[t] for t, cols in MIGRATIONS.items())
+        if "users" in before and (outdated or "outreach" not in before):
             try:
                 await self._backup_before_upgrade()
             except Exception:                        # нет места на диске и т.п. — обновлению это не мешает
                 log.exception("Не удалось сделать копию базы перед обновлением")
         for table, cols in MIGRATIONS.items():
-            have = {r["name"] for r in await self._all(f"PRAGMA table_info({table})")}
             for col, decl in cols.items():
-                if col not in have:
+                if col not in have[table]:
                     await self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
                     added.add((table, col))
         if ("applied", "remind_at") in added:   # отклики из прошлой версии: тоже спросить «Ответили?»
@@ -869,28 +877,36 @@ class Database:
             f"({', '.join('?' * len(expected))})", (*values.values(), app_id, *expected))
         return cur.rowcount == 1
 
-    async def next_application(self, user_id: int, at: int, auto: bool = True) -> Application | None:
-        """Следующий одобренный отклик, которому пора уходить. auto=False — кроме отобранных автоматом."""
+    async def next_application(self, user_id: int, at: int, kind: str = "telegram") -> Application | None:
+        """Следующий одобренный отклик, которому пора уходить: в Telegram или на почту. Одобрены вместе — лучший первым."""
         r = await self._one("SELECT * FROM outreach WHERE user_id = ? AND status = 'approved' AND send_at <= ? "
-                            "AND (? OR mode != 'auto') ORDER BY send_at, id LIMIT 1", (user_id, at, int(auto)))
+                            "AND kind = ? ORDER BY send_at, score DESC, id LIMIT 1", (user_id, at, kind))
         return _application(r) if r else None
 
-    async def count_attempts(self, user_id: int, since: int, test: bool, mode: str = "") -> int:
-        """Сколько откликов ушло (или, возможно, ушло) с момента since. Настоящие считаются всегда,
-        тестовые — только в тестовом режиме. Если точно не ушёл, sent_at равен 0 и попытка не считается."""
+    async def count_attempts(self, user_id: int, since: int, test: bool, kind: str = "telegram") -> int:
+        """Сколько откликов ушло (или, возможно, ушло) с момента since: у Telegram и почты лимиты отдельные.
+        Настоящие считаются всегда, тестовые — только в тестовом режиме. Если точно не ушёл, sent_at равен 0
+        и попытка не считается. maybe_at — неясная настоящая попытка: она считается, даже если повтор сорвался."""
         return (await self._one(
-            "SELECT COUNT(*) AS n FROM outreach WHERE user_id = ? AND sent_at > 0 AND sent_at >= ? "
-            "AND test <= ? AND (? = '' OR mode = ?)", (user_id, since, int(test), mode, mode)))["n"]
+            "SELECT COUNT(*) AS n FROM outreach WHERE user_id = ? AND kind = ? "
+            "AND ((sent_at > 0 AND sent_at >= ? AND test <= ?) OR (maybe_at > 0 AND maybe_at >= ?))",
+            (user_id, kind, since, int(test), since)))["n"]
 
     async def was_contacted(self, user_id: int, contact: str, peer_id: int, since: int, test: bool,
                             skip_id: int = 0) -> bool:
-        """Писали ли (или, возможно, писали) этому человеку с момента since: по @имени или по его ID.
+        """Писали ли (или, возможно, писали) этому человеку с момента since: по @имени, почте или его ID в Telegram.
         skip_id — сам этот отклик: повтор после обрыва связи идёт с тем же random_id."""
         return bool(await self._one(
-            "SELECT 1 FROM outreach WHERE user_id = ? AND id != ? AND kind = 'telegram' "
+            "SELECT 1 FROM outreach WHERE user_id = ? AND id != ? AND kind IN ('telegram', 'email') "
             "AND ((status IN ('sent', 'sending') AND sent_at >= ? AND test <= ?) OR (maybe_at > 0 AND maybe_at >= ?)) "
             "AND (contact = ? OR (? != 0 AND peer_id = ?)) LIMIT 1",
             (user_id, skip_id, since, int(test), since, contact.lower(), peer_id, peer_id)))
+
+    async def last_letters(self, user_id: int, skip_hash: str = "", limit: int = 15) -> list[str]:
+        """Последние тексты откликов на другие вакансии: новый не должен повторять их слово в слово."""
+        return [r["text"] for r in await self._all(
+            "SELECT text FROM outreach WHERE user_id = ? AND text != '' AND text_hash != ? ORDER BY id DESC LIMIT ?",
+            (user_id, skip_hash, limit))]
 
     async def applied_messages(self, user_id: int, since: int = 0) -> list[StoredMessage]:
         """Вакансии с отметкой «Откликнулся» с момента since."""

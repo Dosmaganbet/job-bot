@@ -2,7 +2,7 @@
 
     python3 scripts/merge_env.py .env .env.laptop
 
-* Настройки из списка UPDATABLE берутся с ноутбука, если там они заполнены (ключи AI, пульс, доступ...).
+* Настройки из списка UPDATABLE берутся с ноутбука, если там они заполнены (ключи AI, пульс, доступ, почта...).
 * Остальные (BOT_TOKEN, API_ID, API_HASH, ADMIN_ID...) добавляются, только если на сервере их нет совсем:
   вход в Telegram на сервере не сбивается.
 """
@@ -11,7 +11,7 @@ import sys
 
 UPDATABLE = {"GROQ_API_KEY", "GEMINI_API_KEY", "GROQ_MODEL", "GEMINI_MODEL", "AI_MIN_SCORE", "AI_DAILY_LIMIT",
              "ACCESS_MODE", "MAX_USERS", "HEALTHCHECK_URL", "BACKUP_DAYS", "TZ_OFFSET", "QUIET_START", "QUIET_END", "DIGEST_HOUR", "WEEKLY_HOUR", "FEEDS_MINUTES", "OCR_DAILY_LIMIT", "LOOKBACK_DAYS", "MAX_BACKLOG",
-             "RETENTION_DAYS"}
+             "RETENTION_DAYS", "GMAIL_ADDRESS", "GMAIL_APP_PASSWORD"}
 LINE = re.compile(r"^\s*([A-Z_][A-Z0-9_]*)\s*=\s*(.*?)\s*$")
 
 

@@ -11,6 +11,7 @@ from jobbot.db import now
 from jobbot.filters import INCLUDE
 from jobbot.service import Incoming
 
+from .fake_gmail import ADDRESS, FakeGmail
 from .harness import ADMIN, FRIEND, Harness
 
 GROUP = -1001234567890
@@ -104,16 +105,21 @@ async def test_user_without_ai(db, service, sender, seed):
 
 @pytest.mark.parametrize("seed", range(4))
 async def test_owner_presses_everything_in_outreach(db, ai_service, sender, fake_ai, seed):
-    """«🚀 Отклики» и «📎 Моё резюме»: робот нажимает всё подряд, между нажатиями работает отправка."""
+    """«🚀 Отклики» и «📎 Моё резюме»: робот нажимает всё подряд, между нажатиями работает отправка. Половине роботов
+    подключена почта (поддельный Gmail)."""
     fake_ai.contact = "text"
     h = Harness(db, ai_service, sender)
+    gmail = FakeGmail()
+    if seed >= 2:
+        h.outreach.mailer = gmail.mailer()
     ai_service.clock = lambda: now() // 86400 * 86400 + 7 * 3600        # 12:00 по Астане
     h.outreach.cv.save("ru" if seed % 2 else "en", b"%PDF-1.7 startxref %%EOF")
     await world(h, ADMIN, theme="on" if seed % 2 else "off")
     for name in ("hr_kaspi", "hr_two", "hr_three"):
         h.account.person(name)
     for i, text in enumerate(("SOC аналитик, писать @hr_two", "SOC инженер <L2> & Co, писать @hr_three",
-                              "SOC analyst, English, contact @hr_kaspi"), 50):
+                              "SOC analyst, English, contact @hr_kaspi", "SOC дежурный <3, писать на duty@x.kz",
+                              "SOC оператор, писать на cv@y.kz, в теме письма укажите «SOC <1>»"), 50):
         m = await ai_service.ingest(Incoming(GROUP, i, now() - 3000, text))
         await ai_service.ai_info(m, {ADMIN: await db.get_user(ADMIN)})
     await h.outreach.build_pack()
@@ -145,6 +151,9 @@ async def test_owner_presses_everything_in_outreach(db, ai_service, sender, fake
         h.session.messages = dict(list(h.session.messages.items())[-20:])
     assert len(pressed) > 25, sorted(pressed)
     assert all(s.to == "me" or s.to in h.account.people for s in h.account.sent)
+    assert {m.to for m in gmail.inbox} <= {ADDRESS, "duty@x.kz"}         # на адрес с особой темой робот не отправит, как ни жми
+    assert bool(gmail.inbox) is (seed >= 2)
+    gmail.close()
     await sender.join()
 
 
