@@ -143,7 +143,10 @@ class Sender:
             item = await self._take()
             ok: bool | None = False
             try:
-                ok = await self._deliver(item)
+                try:
+                    ok = await self._deliver(item)
+                except Exception:                   # такой ошибки не ждали: считаем, что не дошло
+                    log.exception("Непредвиденная ошибка при отправке")
                 if ok is not None:
                     await self._finish(item, ok)
             except asyncio.CancelledError:
@@ -151,7 +154,7 @@ class Sender:
                     self._queues.setdefault(item.chat_id, deque()).appendleft(item)
                 raise
             except Exception:
-                log.exception("Непредвиденная ошибка при отправке")
+                log.exception("Не удалось записать итог отправки")
             if not self._queues:
                 self._idle.set()
 

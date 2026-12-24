@@ -12,6 +12,8 @@ from dataclasses import dataclass
 TOKEN_RE = re.compile(r"[^\W_]+[+#]*")
 
 URL_RE = re.compile(r"(https?://\S+|www\.\S+|t\.me/\S+)", re.IGNORECASE)
+# То же, а ещё почта и @имена: слова внутри них о самой вакансии ничего не говорят
+LINK_RE = re.compile(r"https?://\S+|www\.\S+|\b(?:t|telegram)\.me/\S+|[\w.+-]+@[\w-]+\.[\w.-]+|(?<![\w.])@\w+", re.IGNORECASE)
 
 
 def norm_word(s: str) -> str:
@@ -30,6 +32,11 @@ class Token:
 def tokenize(text: str) -> list[Token]:
     """Разбивает текст на слова, запоминая их позиции в исходном тексте."""
     return [Token(norm_word(m.group()), m.start(), m.end()) for m in TOKEN_RE.finditer(text)]
+
+
+def without_links(text: str) -> str:
+    """Текст без ссылок, почты и @имён — чтобы искать в нём слова и города."""
+    return LINK_RE.sub(" ", text)
 
 
 def _plain_words(text: str) -> list[str]:

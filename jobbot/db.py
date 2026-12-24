@@ -87,6 +87,7 @@ CREATE TABLE IF NOT EXISTS ai_scores (
     created_at  INTEGER NOT NULL,
     PRIMARY KEY (user_id, text_hash)
 );
+CREATE INDEX IF NOT EXISTS ai_scores_text ON ai_scores(text_hash);
 -- «👎 Не то»: помогает AI понять, что человеку не подходит
 CREATE TABLE IF NOT EXISTS dislikes (
     user_id    INTEGER NOT NULL,
@@ -222,6 +223,9 @@ MIGRATIONS = {
     },
     "messages": {
         "url": "TEXT",                           # ссылка на вакансию с сайта (для Telegram — пусто)
+        # Ещё не разослана (бот перезапустился, не было связи): когда попробовать снова. 0 — всё, разослана
+        "queued": "INTEGER NOT NULL DEFAULT 0",
+        "tries": "INTEGER NOT NULL DEFAULT 0",   # сколько раз уже пробовали
     },
     "applied": {
         "stage": "TEXT NOT NULL DEFAULT ''",     # '' / interview / offer / rejected / silent
@@ -241,7 +245,13 @@ MIGRATIONS = {
 
 FEED_BASE = -9_000_000_000_000   # «chat_id» сайтов: FEED_BASE - id (не пересекается с Telegram)
 FOLLOWUP_DAYS = 6                # через сколько дней спросить «Ответили?»
+RESEND_AFTER = (300, 900, 3600, 3 * 3600, 6 * 3600)   # не дошло — повторяем всё реже, потом сдаёмся
+REMOVED_KEY = "removed_groups"   # группы, которые админ убрал сам: «Авто» их не возвращает
 STAGES = ("interview", "offer", "rejected", "silent")
+# Сохранённые («⭐») и те, на которые откликнулись, не удаляем, пока человек сам их не уберёт
+NOT_KEPT = ("NOT EXISTS (SELECT 1 FROM saved s WHERE s.chat_id = messages.chat_id AND s.message_id = messages.message_id) "
+            "AND NOT EXISTS (SELECT 1 FROM applied a WHERE a.chat_id = messages.chat_id "
+            "AND a.message_id = messages.message_id)")
 
 
 def feed_chat_id(feed_id: int) -> int:
@@ -418,6 +428,7 @@ class Database:
                                     (FOLLOWUP_DAYS * 86400,))
         if ("users", "wish") in added:           # описания из прошлой версии люди писали сами
             await self.conn.execute("UPDATE users SET wish = profile")
+        await self.conn.execute("CREATE INDEX IF NOT EXISTS messages_queued ON messages(queued) WHERE queued > 0")
 
     async def close(self) -> None:
         if self.conn:
@@ -620,11 +631,22 @@ class Database:
             await self._exec(
                 "UPDATE sources SET title = ?, username = ? WHERE chat_id = ?", (title, username, chat_id)
             )
+        elif chat_id in (removed := await self.removed_sources()):
+            await self.kv_set(REMOVED_KEY, json.dumps(sorted(removed - {chat_id})))
         return cur.rowcount > 0
 
     async def delete_source(self, chat_id: int) -> bool:
         cur = await self._exec("DELETE FROM sources WHERE chat_id = ?", (chat_id,))
+        if cur.rowcount:
+            await self.kv_set(REMOVED_KEY, json.dumps(sorted(await self.removed_sources() | {chat_id})))
         return cur.rowcount > 0
+
+    async def removed_sources(self) -> set[int]:
+        """Группы, которые админ убрал из бота."""
+        try:
+            return {int(x) for x in json.loads(await self.kv_get(REMOVED_KEY, "[]"))}
+        except (ValueError, TypeError):
+            return set()
 
     async def list_sources(self) -> list[Source]:
         rows = await self._all("SELECT * FROM sources ORDER BY title")
@@ -648,23 +670,25 @@ class Database:
 
     # ---------- сообщения ----------
     async def save_message(self, m: StoredMessage) -> str:
-        """Сохраняет сообщение. Возвращает 'new', 'changed' (текст отредактирован) или 'same'."""
-        old = await self._one(
-            "SELECT text_hash FROM messages WHERE chat_id = ? AND message_id = ?", (m.chat_id, m.message_id)
-        )
-        if old is None:
-            await self._exec(
-                "INSERT INTO messages(chat_id, message_id, date, text, text_hash, url) VALUES (?, ?, ?, ?, ?, ?)",
-                (m.chat_id, m.message_id, m.date, m.text, m.text_hash, m.url),
-            )
+        """Сохраняет сообщение. Возвращает 'new', 'changed' (текст отредактирован) или 'same'.
+
+        Проверка и запись — одним запросом: одно и то же сообщение могут одновременно принести и событие Telegram,
+        и плановая проверка групп. Новое и изменённое ждёт рассылки (queued), пока её не закончат."""
+        cur = await self._exec(
+            "INSERT OR IGNORE INTO messages(chat_id, message_id, date, text, text_hash, url, queued) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)", (m.chat_id, m.message_id, m.date, m.text, m.text_hash, m.url, now()))
+        if cur.rowcount == 1:
             return "new"
-        if old["text_hash"] == m.text_hash:
-            return "same"
-        await self._exec(
-            "UPDATE messages SET text = ?, text_hash = ? WHERE chat_id = ? AND message_id = ?",
-            (m.text, m.text_hash, m.chat_id, m.message_id),
-        )
-        return "changed"
+        cur = await self._exec(
+            "UPDATE messages SET text = ?, text_hash = ?, queued = ?, tries = 0 "
+            "WHERE chat_id = ? AND message_id = ? AND text_hash != ?",
+            (m.text, m.text_hash, now(), m.chat_id, m.message_id, m.text_hash))
+        if cur.rowcount:
+            return "changed"
+        # та же вакансия, но, например, исправили ссылку для отклика: рассылать не нужно, а текст обновим
+        await self._exec("UPDATE messages SET text = ? WHERE chat_id = ? AND message_id = ? AND text != ?",
+                         (m.text, m.chat_id, m.message_id, m.text))
+        return "same"
 
     async def get_message(self, chat_id: int, message_id: int) -> StoredMessage | None:
         r = await self._one("SELECT * FROM messages WHERE chat_id = ? AND message_id = ?", (chat_id, message_id))
@@ -676,6 +700,37 @@ class Database:
             "OR chat_id IN (SELECT ? - id FROM feeds)) ORDER BY date", (since, FEED_BASE)
         )
         return [_msg(r) for r in rows]
+
+    # ---------- ещё не разосланное ----------
+    async def delivered(self, refs) -> None:
+        """Вакансии разосланы всем, кому подходят. refs — пары (chat_id, message_id). Если за это время кому-то
+        не дошло и requeue() назначил повтор на потом, он остаётся в силе."""
+        await self.conn.executemany(
+            "UPDATE messages SET queued = 0 WHERE chat_id = ? AND message_id = ? AND queued <= ?",
+            [(*ref, now()) for ref in refs])
+        await self.conn.commit()
+
+    async def requeue(self, refs) -> None:
+        """Не дошло до человека: попробуем позже, с каждым разом реже."""
+        for chat_id, message_id in refs:
+            r = await self._one("SELECT tries FROM messages WHERE chat_id = ? AND message_id = ?", (chat_id, message_id))
+            if r and r["tries"] < len(RESEND_AFTER):
+                await self._exec("UPDATE messages SET queued = ? WHERE chat_id = ? AND message_id = ?",
+                                 (now() + RESEND_AFTER[r["tries"]], chat_id, message_id))
+
+    async def unsent(self, since: int, at: int | None = None) -> list[StoredMessage]:
+        """Неразосланные вакансии не старше since, которым пора к моменту at (None — все, не дожидаясь срока)."""
+        rows = await self._all(
+            "SELECT * FROM messages WHERE queued > 0 AND queued <= ? AND tries < ? AND date >= ? ORDER BY date",
+            (2 ** 62 if at is None else at, len(RESEND_AFTER), since))
+        return [_msg(r) for r in rows]
+
+    async def note_try(self, refs) -> None:
+        """Сейчас попробуем ещё раз. Записываем заранее: если от вакансии бот падает, это не повторится бесконечно."""
+        await self.conn.executemany(
+            "UPDATE messages SET tries = tries + 1, queued = ? WHERE chat_id = ? AND message_id = ?",
+            [(now(), *ref) for ref in refs])
+        await self.conn.commit()
 
     # ---------- что кому отправлено ----------
     async def reserve_sent(self, user_id: int, m: StoredMessage) -> bool:
@@ -926,12 +981,25 @@ class Database:
         await self._exec("INSERT OR IGNORE INTO pending(user_id, chat_id, message_id, added_at) VALUES (?, ?, ?, ?)",
                          (user_id, chat_id, message_id, now()))
 
-    async def take_pending(self, user_id: int) -> list[StoredMessage]:
+    async def take_pending(self, user_id: int, since: int = 0) -> list[StoredMessage]:
+        """Забирает отложенное. Что отложили раньше since (человек был на паузе), уже не нужно."""
         rows = await self._all(
             "SELECT m.* FROM pending p JOIN messages m ON m.chat_id = p.chat_id AND m.message_id = p.message_id "
-            "WHERE p.user_id = ? ORDER BY m.date", (user_id,))
+            "WHERE p.user_id = ? AND p.added_at >= ? ORDER BY m.date", (user_id, since))
         await self._exec("DELETE FROM pending WHERE user_id = ?", (user_id,))
         return [_msg(r) for r in rows]
+
+    async def pending_hashes(self, user_id: int) -> set[str]:
+        """Вакансии, отложенные до утра или до подборки: человек их ещё не видел."""
+        return {r["text_hash"] for r in await self._all(
+            "SELECT m.text_hash FROM pending p JOIN messages m ON m.chat_id = p.chat_id AND m.message_id = p.message_id "
+            "WHERE p.user_id = ?", (user_id,))}
+
+    async def drop_pending(self, user_id: int, text_hash: str) -> None:
+        """Посмотрел сам, не дожидаясь утра."""
+        await self._exec("DELETE FROM pending WHERE user_id = ? AND EXISTS (SELECT 1 FROM messages m WHERE "
+                         "m.chat_id = pending.chat_id AND m.message_id = pending.message_id AND m.text_hash = ?)",
+                         (user_id, text_hash))
 
     async def users_with_pending(self) -> list[int]:
         """У кого есть отложенное и кому его можно отправить (не на паузе, доступ действует)."""
@@ -1006,7 +1074,7 @@ class Database:
 
     async def delete_feed(self, feed_id: int) -> bool:
         cur = await self._exec("DELETE FROM feeds WHERE id = ?", (feed_id,))
-        await self._exec("DELETE FROM messages WHERE chat_id = ?", (feed_chat_id(feed_id),))
+        await self._exec(f"DELETE FROM messages WHERE chat_id = ? AND {NOT_KEPT}", (feed_chat_id(feed_id),))
         return cur.rowcount > 0
 
     async def feed_result(self, feed_id: int, ok: bool, error: str | None = None, added: int = 0,
@@ -1051,12 +1119,7 @@ class Database:
     async def cleanup(self, retention_days: int) -> int:
         """Удаляет записи старше retention_days дней. Возвращает число удалённых сообщений."""
         cutoff = now() - retention_days * 86400
-        # сохранённые вакансии («⭐») не удаляем, пока человек сам их не уберёт
-        cur = await self._exec(
-            "DELETE FROM messages WHERE date < ? AND NOT EXISTS (SELECT 1 FROM saved s "
-            "WHERE s.chat_id = messages.chat_id AND s.message_id = messages.message_id) AND NOT EXISTS "
-            "(SELECT 1 FROM applied a WHERE a.chat_id = messages.chat_id AND a.message_id = messages.message_id)",
-            (cutoff,))
+        cur = await self._exec(f"DELETE FROM messages WHERE date < ? AND {NOT_KEPT}", (cutoff,))
         await self._exec("DELETE FROM sent WHERE sent_at < ?", (cutoff,))
         await self._exec("DELETE FROM ai_cache WHERE created_at < ?", (cutoff,))
         await self._exec("DELETE FROM ai_scores WHERE created_at < ?", (cutoff,))

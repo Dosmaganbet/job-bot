@@ -100,13 +100,13 @@ async def healthcheck_loop(url: str, alive: Callable[[], bool], pinger=ping) -> 
 
 
 class Liveness:
-    """Бот считается живым, если очередь отправки двигается и опрос Telegram не завис."""
+    """Бот считается живым, если каждая важная часть (база, опрос Telegram) отмечалась за последние 15 минут."""
 
-    def __init__(self):
-        self.last_update = time.monotonic()
+    def __init__(self, *parts: str):
+        self.seen = dict.fromkeys(parts, time.monotonic())
 
-    def touch(self) -> None:
-        self.last_update = time.monotonic()
+    def touch(self, part: str) -> None:
+        self.seen[part] = time.monotonic()
 
     def alive(self) -> bool:
-        return time.monotonic() - self.last_update < 15 * 60
+        return all(time.monotonic() - t < 15 * 60 for t in self.seen.values())

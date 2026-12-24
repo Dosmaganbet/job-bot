@@ -92,7 +92,7 @@ class FakeAI:
         a = Analysis(is_vacancy="резюме" not in low, scam="в день" in low,
                      scam_reason="обещают большой доход без опыта" if "в день" in low else "",
                      title=text.splitlines()[0][:40], city="Астана" if "астан" in low else "",
-                     level="junior" if "junior" in low else "", summary="Суть: " + text[:30],
+                     level="junior" if "junior" in low else "", summary="Суть: " + " ".join(text[:30].split()),
                      contact=contact, **self.mail_answer(mails),
                      skills=(["Linux", "SIEM"] if "soc" in low else []) + (["Python"] if "python" in low else []))
         for uid in profiles:

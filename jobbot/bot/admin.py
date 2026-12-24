@@ -163,15 +163,22 @@ async def add_many(reader: Reader, db: Database, groups: list[ChatInfo]) -> int:
     return len(new)
 
 
+async def auto_add(db: Database, reader: Reader) -> int:
+    """«Авто»: новые группы аккаунта-читателя. Те, что админ убрал сам, не возвращаем."""
+    if await db.kv_get(AUTO_KEY) != "1" or not reader.available:
+        return 0
+    removed = await db.removed_sources()
+    return await add_many(reader, db, [g for g in await reader.my_groups() if g.chat_id not in removed])
+
+
 async def auto_groups_loop(db: Database, reader: Reader) -> None:
     """Если включено «Авто», раз в 30 минут добавляет в источники новые группы аккаунта-читателя."""
     await asyncio.sleep(90)
     while True:
         try:
-            if await db.kv_get(AUTO_KEY) == "1" and reader.available:
-                n = await add_many(reader, db, await reader.my_groups())
-                if n:
-                    log.info("Авто: добавлено новых групп-источников: %s", n)
+            n = await auto_add(db, reader)
+            if n:
+                log.info("Авто: добавлено новых групп-источников: %s", n)
         except Exception:
             log.exception("Авто-добавление групп не удалось, попробую позже")
         await asyncio.sleep(AUTO_EVERY)
@@ -218,7 +225,19 @@ async def cb_source(call: CallbackQuery, db: Database) -> None:
         text += f"\n\n⚠️ {escape(s.last_error)}"
     await show(call, text, kb.markup([
         [kb.url_btn("🔗 Открыть", f"https://t.me/{s.username}")] if s.username else [],
-        [kb.btn("🗑 Убрать из бота", f"srcdel:{s.chat_id}:{page}", kb.RED)], [kb.btn("‹ Группы", f"adm:src:{page}")]]))
+        [kb.btn("🗑 Убрать из бота", f"adm:sd:{s.chat_id}:{page}", kb.RED)], [kb.btn("‹ Группы", f"adm:src:{page}")]]))
+
+
+@router.callback_query(F.data.startswith("adm:sd:"))
+async def cb_del_source_ask(call: CallbackQuery, db: Database) -> None:
+    _, _, chat_id, page = call.data.split(":")
+    s = await db.get_source(int(chat_id))
+    if s is None:
+        return await show(call, *await sources_view(db, int(page)))
+    await show(call, f"🗑 Убрать группу <b>{escape(s.title)}</b>?\n\nНовые вакансии из неё приходить не будут. Из самой "
+                     "группы аккаунт не выйдет, и вернуть её можно в любой момент: «➕ Выбрать из моих групп».",
+               kb.markup([[kb.btn("Да, убрать", f"srcdel:{chat_id}:{page}", kb.RED),
+                           kb.btn("Отмена", f"adm:s:{chat_id}:{page}")]]))
 
 
 @router.callback_query(F.data.startswith("srcdel:"))
@@ -807,7 +826,7 @@ async def feeds_view(db: Database, tz: int = 5) -> tuple[str, object]:
         status = (f"⚠️ {escape(f['last_error'][:80])}" if f["last_error"]
                   else f"проверен {fmt_time(f['last_ok'], tz)}" if f["last_ok"] else "ещё не проверялся")
         lines.append(f"• <b>{escape((f['title'] or f['url'])[:60])}</b> — вакансий: {f['items']}\n      <i>{status}</i>")
-        rows.append([kb.btn(f"🗑 {(f['title'] or f['url'])[:35]}", f"fd:del:{f['id']}")])
+        rows.append([kb.btn(f"🗑 {(f['title'] or f['url'])[:35]}", f"fd:ask:{f['id']}")])
     rows.append([kb.btn("⭐️ Рекомендованные", "fd:rec", kb.BLUE), kb.btn("➕ Своя ссылка", "fd:add")])
     return "\n".join(lines), kb.markup(rows + [[HOME]])
 
@@ -822,6 +841,16 @@ async def cmd_feeds(message: Message, state: FSMContext, db: Database, service: 
 async def cb_feeds(call: CallbackQuery, state: FSMContext, db: Database, service: VacancyService) -> None:
     await state.clear()
     await show(call, *await feeds_view(db, service.tz_offset))
+
+
+@router.callback_query(F.data.startswith("fd:ask:"))
+async def cb_feed_del_ask(call: CallbackQuery, db: Database, service: VacancyService) -> None:
+    feed = await db.get_feed(int(call.data.split(":")[2]))
+    if feed is None:
+        return await show(call, *await feeds_view(db, service.tz_offset))
+    await show(call, f"🗑 Убрать сайт <b>{escape(feed['title'] or feed['url'])}</b>?\n\nЕго вакансии пропадут из списка. "
+                     "Избранное и отклики останутся.",
+               kb.markup([[kb.btn("Да, убрать", f"fd:del:{feed['id']}", kb.RED), kb.btn("Отмена", "adm:feeds")]]))
 
 
 @router.callback_query(F.data.startswith("fd:del:"))

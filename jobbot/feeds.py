@@ -115,7 +115,7 @@ def parse_feed(data: bytes, source_name: str = "") -> tuple[str, list[FeedItem]]
     """RSS 2.0 или Atom → (название ленты, вакансии)."""
     try:
         root = ET.fromstring(data)
-    except ET.ParseError as e:
+    except (ET.ParseError, ValueError, LookupError) as e:      # в том числе неизвестная кодировка
         raise FeedError(f"это не RSS/Atom ({e})") from None
     kind = _local(root.tag)
     items: list[FeedItem] = []
@@ -235,6 +235,8 @@ async def read_feed(db: Database, service: VacancyService, feed, lookback_days: 
         m = await service.ingest(Incoming(chat_id, it.message_id, it.date, it.text, it.link or None))
         if m and it.date >= cutoff:
             fresh.append(m)
+        elif m:
+            await service.skip(m)
     await db.feed_result(feed["id"], ok=True, added=len(fresh), title=title)
     if fresh:
         await db.incr("feed_items", len(fresh))
@@ -259,11 +261,18 @@ async def feeds_loop(db: Database, service: VacancyService, settings) -> None:
     await asyncio.sleep(60)            # дать боту спокойно запуститься
     while True:
         try:
-            for feed in await db.list_feeds():
-                await read_feed(db, service, feed, settings.lookback_days)
-                await asyncio.sleep(3)
-        except asyncio.CancelledError:
-            raise
+            await read_all(db, service, settings.lookback_days)
         except Exception:
             log.exception("Ошибка при чтении сайтов")
         await asyncio.sleep(settings.feeds_minutes * 60)
+
+
+async def read_all(db: Database, service: VacancyService, lookback_days: int, fetch=download, pause: float = 3) -> None:
+    """Читает все сайты по очереди. Ошибка на одном остальным не мешает."""
+    for feed in await db.list_feeds():
+        try:
+            await read_feed(db, service, feed, lookback_days, fetch)
+        except Exception as e:
+            log.exception("Ошибка при чтении сайта «%s»", feed["title"] or feed["url"])
+            await db.feed_result(feed["id"], ok=False, error=f"ошибка при разборе ({type(e).__name__})")
+        await asyncio.sleep(pause)

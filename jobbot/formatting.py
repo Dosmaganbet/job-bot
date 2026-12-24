@@ -12,7 +12,7 @@ from .db import Source, StoredMessage, now
 from .filters import UserFilter, match, merge_spans, text_line
 from .presets import CITY, REMOTE, place_ids, place_spans
 from .salary import salary_of
-from .textutil import tokenize
+from .textutil import tokenize, without_links
 from .theme import PLAIN, Theme
 
 if TYPE_CHECKING:
@@ -132,7 +132,7 @@ def brief(m: StoredMessage, info: "Analysis | None" = None) -> Brief:
     if info and (info.city or info.work_format):
         place = _dedup_join([info.city, FORMATS.get(info.work_format, info.work_format)])
     else:
-        found = place_ids(text_line(tokenize(m.text)))
+        found = place_ids(text_line(tokenize(without_links(m.text))))
         cities = [CITY[c].name for c in CITY if c in found and c != REMOTE]
         place = _dedup_join((cities if len(cities) <= 3 else ["разные города"]) +
                             (["удалённо"] if REMOTE in found or m.url else []))
@@ -186,7 +186,7 @@ def render_vacancy(m: StoredMessage, source: Source | None, flt: UserFilter,
     text = truncate(m.text)
     tokens = tokenize(text)
     spans = merge_spans(match(text, flt, tokens).spans + place_spans(tokens, flt.cities))
-    title = escape(source.title if source else "Группа")
+    title = escape(source.title if source else "🌐 Сайт" if m.url else "Группа")
     username = source.username if source else None
     if m.url:      # вакансия с сайта: ссылка ведёт на сайт-источник
         link = m.url

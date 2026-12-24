@@ -82,9 +82,10 @@ class Provider:
             self.day, self.used_today = today, 0
 
     def spare_model(self) -> str:
-        """Лучшая модель, у которой ещё есть лимит: у каждой он свой. Пусто — запасных нет."""
+        """Лучшая модель, у которой ещё есть лимит: у каждой он свой. Пусто — запасных нет.
+        Список моделей при запуске мог не загрузиться — тогда пробуем любую из предпочитаемых."""
         t = time.time()
-        return next((m for m in self.preferred if m in self.listed and m not in self.bad_models
+        return next((m for m in self.preferred if (m in self.listed or not self.listed) and m not in self.bad_models
                      and self.tired.get(m, 0) <= t), "")
 
     def wake(self) -> None:
@@ -386,7 +387,7 @@ def parse_json(text: str) -> dict:
 def _s(v: Any, limit: int = 200) -> str:
     if v is None:
         return ""
-    s = str(v).strip()
+    s = " ".join(str(v).split())            # всегда одна строка
     return "" if s.lower() in ("null", "none", "unknown", "n/a", "-", "нет", "не указано", "не указан") else s[:limit]
 
 
@@ -399,8 +400,23 @@ def _b(v: Any) -> bool:
 def _score(v: Any) -> int | None:
     try:
         return max(0, min(10, round(float(v))))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
+
+
+def _scores(v: Any) -> list[tuple[int, int, str]]:
+    """Оценки из ответа AI: (номер, оценка, почему). Просим словарь {"1": {"score": 8}}, но модель иногда отвечает
+    списком [{"id": 1, "score": 8}] — понимаем и его."""
+    if isinstance(v, list):
+        v = {next((x[k] for k in ("id", "номер", "number", "n", "index") if k in x), ""): x
+             for x in v if isinstance(x, dict)}
+    out = []
+    for k, x in (v.items() if isinstance(v, dict) else ()):
+        digits = str(k).strip().lstrip("#")
+        sc = _score(x.get("score") if isinstance(x, dict) else x)
+        if digits.isdecimal() and sc is not None:
+            out.append((int(digits), sc, _s(x.get("why"), 120) if isinstance(x, dict) else ""))
+    return out
 
 
 def _skills(v: Any) -> list[str]:
@@ -417,7 +433,7 @@ def _skills(v: Any) -> list[str]:
 def _money(v: Any) -> int:
     try:
         n = int(float(str(v).replace(" ", "").replace("\u00a0", "").replace(",", ".")))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 0
     return n if 0 < n < 10**10 else 0
 
@@ -623,21 +639,7 @@ class SmartAI:
             telegram_only=mail and _b(d.get("telegram_only", False)),
             mail_subject=_s(d.get("mail_subject"), 120) if mail else "",
         )
-        scores = d.get("scores") or {}
-        if isinstance(scores, dict):
-            for k, v in scores.items():
-                try:
-                    uid = int(str(k).strip())
-                except ValueError:
-                    continue
-                if uid not in profiles:
-                    continue
-                if isinstance(v, dict):
-                    sc, why = _score(v.get("score")), _s(v.get("why"), 120)
-                else:
-                    sc, why = _score(v), ""
-                if sc is not None:
-                    a.scores[uid] = (sc, why)
+        a.scores = {uid: (sc, why) for uid, sc, why in _scores(d.get("scores")) if uid in profiles}
         return a
 
     async def score_batch(self, ctx: ProfileCtx, items: list[tuple[int, str]]) -> dict[int, tuple[int, str]]:
@@ -658,19 +660,8 @@ class SmartAI:
             d = parse_json(raw)
         except ValueError as e:
             raise AIUnavailable(f"AI ответил не JSON: {e}") from None
-        out = {}
         wanted = {i for i, _ in items}
-        for k, v in (d.get("scores") or {}).items():
-            try:
-                i = int(str(k).strip().lstrip("#"))
-            except ValueError:
-                continue
-            if i not in wanted:
-                continue
-            sc = _score(v.get("score") if isinstance(v, dict) else v)
-            if sc is not None:
-                out[i] = (sc, _s(v.get("why"), 120) if isinstance(v, dict) else "")
-        return out
+        return {i: (sc, why) for i, sc, why in _scores(d.get("scores")) if i in wanted}
 
     async def make_filter(self, profile: str) -> dict[str, Any]:
         """Описание «кого ищу» -> слова для фильтра + аккуратный профиль."""

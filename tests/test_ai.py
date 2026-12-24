@@ -194,3 +194,32 @@ async def test_minute_limit_and_fixed_model_just_wait():
     with pytest.raises(AIUnavailable):
         await llm.complete("s", "u")
     assert p.model == "gemini-3.8-flash" and not p.ready()
+
+
+async def test_scores_as_a_list():
+    """Вместо словаря модель прислала список. Раньше на этом падали «🔎 Вакансии» и сбор пачки откликов."""
+    answers = ['{"scores": [{"id": 1, "score": 9, "why": "SOC"}, {"id": "2", "score": 3}, {"score": 5}, 7, null]}',
+               '{"scores": [9, 3]}', '{"scores": "нет"}', '{"scores": {"1": {"score": 1e999}, "#2": 8, "три": 1, "3": null}}']
+    http = FakeHTTP({("groq", "models"): [models("openai/gpt-oss-120b")], ("groq", "chat"): [chat(a) for a in answers]})
+    ai = SmartAI(LLM(providers()[:1], transport=http))
+    got = [await ai.score_batch(ProfileCtx("SOC"), [(1, "SOC"), (2, "Бухгалтер"), (3, "Повар")]) for _ in answers]
+    assert got == [{1: (9, "SOC"), 2: (3, "")}, {}, {}, {2: (8, "")}]
+
+
+async def test_analyze_survives_strange_values():
+    http = FakeHTTP({("groq", "models"): [models("openai/gpt-oss-120b")], ("groq", "chat"): [chat(
+        '{"title": "SOC\\n\\nаналитик", "salary_min": 1e999, "salary_max": "250 000", "skills": "Linux", '
+        '"scores": [{"id": 100, "score": 7}]}')]})
+    a = await SmartAI(LLM(providers()[:1], transport=http)).analyze("SOC", {100: ProfileCtx("SOC")})
+    assert (a.title, a.salary_min, a.salary_max, a.skills, a.scores) == ("SOC аналитик", 0, 250000, [], {100: (7, "")})
+
+
+async def test_spare_model_when_model_list_did_not_load():
+    """Список моделей при запуске не загрузился, а у первой модели кончился дневной лимит: берём следующую,
+    а не ставим весь сервис на паузу."""
+    p = Provider("gemini", "https://generativelanguage.googleapis.com/v1beta/openai", "k",
+                 ["gemini-3.8-flash-lite", "gemini-3.8-flash"])
+    http = FakeHTTP({("gemini", "models"): [(503, "", {})],
+                     ("gemini", "chat"): [(429, '{"error": "quota: requests per day"}', {}), chat("привет")]})
+    assert await LLM([p], transport=http).complete("s", "u", json_mode=False) == "привет"
+    assert p.model == "gemini-3.8-flash"

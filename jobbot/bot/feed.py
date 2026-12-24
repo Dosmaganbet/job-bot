@@ -1,10 +1,12 @@
 """«🔎 Вакансии»: список и карточки с листанием, кнопки под вакансией, отклики и подготовка к интервью."""
 from __future__ import annotations
 
+import logging
 import time
 from html import escape
 
 from aiogram import F, Router
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -18,6 +20,8 @@ from ..service import FEED_DAYS, FeedItem, VacancyService, plural
 from ..theme import EFFECT_FIRE, EFFECT_PARTY, day_word
 from . import keyboards as kb
 from .common import Registered, answer_effect, replace, set_buttons, show, typing
+
+log = logging.getLogger(__name__)
 
 router = Router(name="feed")
 router.message.filter(Registered(True))
@@ -114,8 +118,9 @@ async def list_view(service: VacancyService, me: User, mode: str, page: int,
 
 async def open_list(event: Message | CallbackQuery, me: User, service: VacancyService, mode: str = "auto",
                     page: int = 0) -> None:
-    fresh = mode == "fresh"
-    mode = "auto" if fresh or mode not in MODES else mode
+    # «Обновить» или открыли список заново, а с прошлого раза пришло новое. При листании список не меняем
+    fresh = mode == "fresh" or mode == "auto" and service.feed_outdated(me.id)
+    mode = "auto" if mode not in MODES else mode
     if mode not in ("saved", "pack") and service.ai_on and me.profile and (fresh or not service.feed_ready(me.id)):
         wait = await show(event, "🔎 <b>Подбираю вакансии…</b>\n\nAI читает каждую и сравнивает с вашим запросом. "
                                  "Обычно меньше минуты.")
@@ -319,16 +324,28 @@ async def make_draft(message: Message, me: User, m: StoredMessage, service: Vaca
     info = await service.cached_info(m)
     contact = find_contact(info.contact if info else "")
     where = "" if contact or not (info and info.contact) else f"\n\n✉️ Куда писать: {escape(info.contact)}"
-    hint = {"telegram": "Кнопка «✉️ Написать» откроет чат, текст уже будет там.",
-            "email": "Нажмите на почту — адрес скопируется."}.get(contact.kind if contact else "", "")
     head = "🇬🇧 <b>Отклик на английском</b>" if lang == "en" else "✍️ <b>Ваш отклик</b>"
-    out = (f"{head}\n<i>{escape(await service.title_of(m))}</i>\n\n<code>{escape(text)}</code>{where}\n\n"
-           f"Нажмите на текст, чтобы скопировать, и проверьте факты. {hint}")
-    markup = kb.draft_kb(f"{m.chat_id}:{m.message_id}", lang, contact, text)
-    if again:
-        await replace(message, out, markup)
-    else:
-        await message.answer(out, reply_markup=markup)
+    title = escape(await service.title_of(m))
+
+    async def send(in_button: str) -> None:
+        """in_button — текст отклика внутри кнопки «Написать»: он сразу окажется в чате."""
+        hint = {"telegram": "Кнопка «✉️ Написать» откроет чат" + (", текст уже будет там." if in_button else "."),
+                "email": "Нажмите на почту — адрес скопируется."}.get(contact.kind if contact else "", "")
+        out = (f"{head}\n<i>{title}</i>\n\n<code>{escape(text)}</code>{where}\n\n"
+               f"Нажмите на текст, чтобы скопировать, и проверьте факты. {hint}")
+        markup = kb.draft_kb(f"{m.chat_id}:{m.message_id}", lang, contact, in_button)
+        if again:
+            await replace(message, out, markup)
+        else:
+            await message.answer(out, reply_markup=markup)
+
+    try:
+        await send(text)
+    except TelegramBadRequest as e:                # весь текст отклика уходит в ссылку кнопки, она бывает слишком длинной
+        if "button" not in str(e).lower():
+            raise
+        log.info("Telegram не принял длинную ссылку в кнопке (%s) — отправляю без текста в ней", e)
+        await send("")
 
 
 def cut(text: str, limit: int = 4000) -> str:
@@ -501,6 +518,7 @@ async def resume_tips(call: CallbackQuery, state: FSMContext, me: User, service:
     if not service.ai_on:
         return await call.answer(AI_OFF_TEXT, show_alert=True)
     if not me.about:
+        await state.clear()                     # не писать отклик, о котором просили когда-то раньше
         await state.set_state(About.waiting)
         await call.answer("Сначала расскажите о себе")
         await call.message.answer(ABOUT_ASK)

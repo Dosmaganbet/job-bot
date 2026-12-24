@@ -464,6 +464,11 @@ async def test_admin_sources(h):
     await h.tap(ADMIN, "IT Jobs")
     assert "нет доступа" in h.screen(ADMIN)
     await h.tap(ADMIN, "Убрать из бота")
+    assert "Убрать группу <b>IT Jobs</b>?" in h.screen(ADMIN)      # одно случайное нажатие группу не убирает
+    await h.tap(ADMIN, "Отмена")
+    assert await h.db.get_source(GROUP)
+    await h.tap(ADMIN, "Убрать из бота")
+    await h.tap(ADMIN, "Да, убрать")
     assert await h.db.list_sources() == []
 
 
@@ -561,3 +566,91 @@ async def test_error_answer(db, service, sender):
     await h.press(FRIEND, "b:l:date:0")
     assert "Что-то пошло не так" in h.toast
     assert any(isinstance(r, SendMessage) for r in h.session.requests)
+
+
+# ---------- бот ждёт текст, а человек ушёл на другой экран ----------
+async def test_leaving_the_screen_cancels_waiting(ha):
+    """Нажал «Изменить» в «Обо мне», передумал и открыл другой экран. Раньше следующее сообщение молча заменяло «Обо мне»,
+    а из него AI пишет письма работодателям."""
+    await fill(ha, ["SOC аналитик, писать @hr"])
+    await friend(ha)
+    about = "3 курс, кибербезопасность, Linux и сети"
+    await ha.db.set_about(FRIEND, about)
+    for screen in ("go:settings", "go:help", "go:applied", "b:l:auto:0", "b:o:date:0", "nt:when", "hp:few", "ny:home", "go:home"):
+        await ha.press(FRIEND, "about:edit")
+        await ha.press(FRIEND, screen)
+        out = await ha.say(FRIEND, "ищу стажировку SOC в Астане от 200к")
+        assert "Я понял так" in out[-1], screen
+        assert (await ha.db.get_user(FRIEND)).about == about, screen
+    await ha.press(FRIEND, "s:pay")
+    await ha.press(FRIEND, "s:m:own")
+    await ha.press(FRIEND, "s:hide")
+    await ha.say(FRIEND, "300000")
+    assert (await ha.db.get_user(FRIEND)).min_salary == 0
+
+
+async def test_marks_under_vacancy_do_not_cancel_waiting(ha):
+    """Бот попросил рассказать о себе, человек по пути отметил ⭐️ другую вакансию — ответ всё равно принимается."""
+    await fill(ha, ["SOC аналитик, писать @hr", "SOC инженер"])
+    await friend(ha)
+    await ha.press(FRIEND, f"v:d:{GROUP}:1")
+    assert "Пара слов о вас" in ha.screen(FRIEND)
+    await ha.press(FRIEND, f"v:s:{GROUP}:2")
+    out = await ha.say(FRIEND, "3 курс, кибербезопасность, Linux и сети")
+    assert "Сохранил" in out[0] and "Ваш отклик" in out[1]
+
+
+async def test_wizard_and_draft_survive_navigation(ha):
+    """Подсказки «Я понял так» и шаги настройки работают, даже если между делом открыли другой экран."""
+    await friend(ha)
+    await ha.press(FRIEND, "s:text")
+    await ha.say(FRIEND, "ищу SOC в Астане")
+    await ha.press(FRIEND, "go:help")
+    await ha.press(FRIEND, "d:ok")
+    assert (await ha.db.get_filter(FRIEND)).include == ["pentest", "soc"]
+    await ha.press(FRIEND, "w:start")
+    await ha.press(FRIEND, "w:j:sec:0")
+    await ha.press(FRIEND, "w:go:where")
+    await ha.press(FRIEND, "w:l:intern")
+    await ha.press(FRIEND, "w:m:own")
+    await ha.say(FRIEND, "250к")
+    assert (await ha.db.get_user(FRIEND)).min_salary == 250_000
+
+
+async def test_long_draft_does_not_break_the_button(ha, monkeypatch):
+    """Весь текст отклика лежит в ссылке кнопки «Написать». Telegram не принял длинную ссылку — отклик всё равно приходит."""
+    from aiogram.exceptions import TelegramBadRequest
+    await fill(ha, ["SOC аналитик, писать @hr_kaspi"])
+    await friend(ha)
+    await ha.db.set_about(FRIEND, "3 курс, кибербезопасность")
+    m = await ha.db.get_message(GROUP, 1)
+    info = await ha.service.ai_info(m, {})
+    info.contact = "@hr_kaspi"
+    await ha.db.put_ai(m.text_hash, info.to_cache())
+
+    async def long_draft(*a, **kw):
+        return "Здравствуйте! " + "Очень подробный отклик. " * 40
+    monkeypatch.setattr(ha.service.ai, "draft_reply", long_draft)
+    real = ha.session._answer
+
+    def strict(method):
+        markup = getattr(method, "reply_markup", None)
+        if any(b.url and len(b.url) > 2048 for row in getattr(markup, "inline_keyboard", None) or [] for b in row):
+            raise TelegramBadRequest(method, "Bad Request: BUTTON_URL_INVALID")
+        return real(method)
+    monkeypatch.setattr(ha.session, "_answer", strict)
+    for _ in range(2):                                             # новый отклик и «Другой вариант» на его месте
+        await (ha.press(FRIEND, f"v:d:{GROUP}:1") if _ == 0 else ha.tap(FRIEND, "Другой вариант"))
+        assert "Очень подробный отклик" in ha.screen(FRIEND) and "текст уже будет там" not in ha.screen(FRIEND)
+        assert "✉️ Написать @hr_kaspi" in ha.labels(FRIEND)
+
+
+async def test_site_is_removed_only_after_yes(h):
+    feed_id = await h.db.add_feed("https://x.example/rss", "Мой сайт")
+    await h.say(ADMIN, "/feeds")
+    await h.tap(ADMIN, "🗑 Мой сайт")
+    assert "Убрать сайт <b>Мой сайт</b>?" in h.screen(ADMIN) and await h.db.get_feed(feed_id)
+    await h.tap(ADMIN, "Да, убрать")
+    assert await h.db.get_feed(feed_id) is None
+    await h.press(ADMIN, f"fd:ask:{feed_id}")                       # старая кнопка: сайта уже нет
+    assert "Пока ни одного сайта" in h.screen(ADMIN)

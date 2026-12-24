@@ -37,8 +37,8 @@ def main() -> int:
     from jobbot.app import run
     try:
         asyncio.run(run(settings))
-    except KeyboardInterrupt:
-        logging.getLogger(__name__).info("Остановлено пользователем (Ctrl+C)")
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        logging.getLogger(__name__).info("Остановлено (Ctrl+C или обновление на сервере)")
     except Exception:
         logging.getLogger(__name__).exception("Бот упал с ошибкой — start.bat перезапустит его")
         return 1

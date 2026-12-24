@@ -26,7 +26,7 @@ from .formatting import Brief, brief, clean_title, find_contact, first_line, mes
 from .presets import geo_ok, place_ids
 from .salary import fmt_kzt, median_kzt, salary_of
 from .sender import Outgoing, Sender
-from .textutil import Fingerprint, dedup_key, fingerprint, near_duplicate, tokenize
+from .textutil import Fingerprint, dedup_key, fingerprint, near_duplicate, tokenize, without_links
 from .theme import AUTO, Theme, day_word, resolve
 
 log = logging.getLogger(__name__)
@@ -35,7 +35,8 @@ PACK_FROM = 4            # с какого количества присылат
 PACK_LINES = 10          # сколько вакансий перечислить в таком списке
 FEED_DAYS = 7            # за сколько дней показывать «🔎 Вакансии»
 FEED_LIMIT = 100         # ... и сколько максимум
-FEED_FRESH = 3600        # через сколько секунд собирать список заново
+FEED_FRESH = 3600        # через сколько секунд собирать список заново, пока человек его листает
+FEED_REOPEN = 300        # ... и если открыл его снова из меню
 BACKLOG_AI_BUDGET = 80   # сколько AI-запросов можно потратить на подтягивание пропущенного за раз
 BATCH_SIZE = 10          # сколько вакансий оценивать одним запросом для одного человека
 BATCH_CALLS = 6          # ... и сколько таких запросов максимум за раз
@@ -168,6 +169,9 @@ class VacancyService:
         self._feeds: dict[tuple[int, str], Feed] = {}
         self._feed_locks: dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
         self._lines: dict[int, tuple[str, set[str]]] = {}    # текст вакансии -> (слова, города)
+        self._in_work: dict[tuple[int, int], float] = {}   # вакансии, которые сейчас собираются или рассылаются
+        self._started = False          # уже досылали то, что осталось от прошлого запуска
+        self._outdated: set[int] = set()     # кому пришло новое после того, как собрали список «🔎 Вакансии»
         self.admin_username = ""       # чтобы дать людям ссылку на админа
         self.outreach = None           # отклики от имени владельца (outreach.py), подключаются при запуске
 
@@ -232,37 +236,50 @@ class VacancyService:
         async with self._index_lock:
             if self.dups.loaded:
                 return
-            for m in await self.db.recent_messages(now() - DUP_WINDOW):
+            for i, m in enumerate(await self.db.recent_messages(now() - DUP_WINDOW)):
                 self.dups.add(m.chat_id, m.message_id, m.text_hash, fingerprint(m.text), m.date)
+                if i % 100 == 99:
+                    await asyncio.sleep(0)          # тысячи вакансий: не задерживаем остальных
             self.dups.loaded = True
 
     async def ingest(self, inc: Incoming) -> StoredMessage | None:
-        """Сохраняет сообщение. Возвращает его, если оно новое или текст изменился."""
+        """Сохраняет сообщение. Возвращает его, если оно новое или текст изменился.
+        Дальше его нужно отдать в deliver() или skip(), иначе resend_unsent() решит, что рассылка сорвалась."""
         text = (inc.text or "").strip()
         if not text or not tokenize(text):
             return None
+        old = await self.db.get_message(inc.chat_id, inc.message_id)
+        if old and old.text == text:                # проверка групп принесла то, что уже пришло событием, или
+            return None                             # под сообщением поставили реакцию
         await self._ensure_index()
         key = dedup_key(text)
         fp = fingerprint(text)
         canon = self.dups.find(fp, key, inc.chat_id, inc.message_id)
         m = StoredMessage(inc.chat_id, inc.message_id, inc.date, text, canon, inc.url)
         state = await self.db.save_message(m)
-        await self.db.update_source_progress(inc.chat_id, inc.message_id)
+        if state == "same":
+            return None
+        self.dups.add(inc.chat_id, inc.message_id, canon, fp, inc.date)
         if state == "new":
             await self.db.incr("messages_read")
             if canon != key:
                 await self.db.incr("dup_fuzzy")
-        if state != "same":
-            self.dups.add(inc.chat_id, inc.message_id, canon, fp, inc.date)
-        return None if state == "same" else m
+        self._in_work[(m.chat_id, m.message_id)] = time.monotonic()
+        return m
+
+    async def skip(self, m: StoredMessage) -> None:
+        """Вакансия сохранена, но рассылать её не нужно (старая)."""
+        await self.db.delivered([(m.chat_id, m.message_id)])
+        self._in_work.pop((m.chat_id, m.message_id), None)
 
     # ---------- подбор по словам и городу ----------
     def _line(self, m: StoredMessage) -> tuple[str, set[str]]:
-        """Слова вакансии одной строкой и упомянутые города. Считается один раз на вакансию."""
+        """Слова вакансии одной строкой и упомянутые города. Считается один раз на вакансию.
+        Слова внутри ссылок и @имён не считаем: «наш канал t.me/almaty_jobs» не значит, что работа в Алматы."""
         key = hash((m.chat_id, m.text))
         got = self._lines.get(key)
         if got is None:
-            line = text_line(tokenize(m.text))
+            line = text_line(tokenize(without_links(m.text)))
             if len(self._lines) >= LINES_CACHE:
                 del self._lines[next(iter(self._lines))]
             got = self._lines[key] = (line, {P.REMOTE} if is_feed(m.chat_id) else place_ids(line))
@@ -384,7 +401,11 @@ class VacancyService:
         async def one(i: int, h: str, m: StoredMessage, uids: set[int]) -> None:
             profiled = {u: users[u] for u in uids if u in users and users[u].profile}
             allow = budget is None or i < budget
-            out[h] = await self.ai_info(m, profiled, allow_call=allow)
+            try:
+                out[h] = await self.ai_info(m, profiled, allow_call=allow)
+            except Exception:                      # сбой на одной вакансии остальным не мешает: придёт по словам
+                log.exception("Не удалось разобрать вакансию через AI")
+                out[h] = None
 
         if budget is None:   # свежие вакансии — сразу, параллельно
             await asyncio.gather(*(one(i, h, m, uids) for i, (h, (m, uids)) in enumerate(ordered)))
@@ -422,11 +443,16 @@ class VacancyService:
     async def _enqueue(self, user: User, m: StoredMessage, info: Analysis | None = None, hold: bool = False) -> bool:
         if not await self.db.reserve_sent(user.id, m):
             return False
-        if hold:   # ночь или подборки по расписанию: отложим
-            await self.db.add_pending(user.id, m.chat_id, m.message_id)
-            await self.db.incr("quiet_held")
-            return True
-        await self._send_card(user, m, info)
+        try:
+            if hold:   # ночь или подборки по расписанию: отложим
+                await self.db.add_pending(user.id, m.chat_id, m.message_id)
+                await self.db.incr("quiet_held")
+            else:
+                await self._send_card(user, m, info)
+        except Exception:                          # не вышло с одной вакансией — остальные идут своим чередом
+            log.exception("Не удалось подготовить вакансию к отправке")
+            await self._not_sent(user.id, [m])
+            return False
         return True
 
     async def _send_card(self, user: User, m: StoredMessage, info: Analysis | None = None) -> None:
@@ -436,9 +462,15 @@ class VacancyService:
             await self.db.incr("vacancies_sent")
 
         async def on_fail():
-            await self.db.unreserve_sent(user.id, m.text_hash)
+            await self._not_sent(user.id, [m])
 
         self.sender.put(Outgoing(user.id, text, link, on_fail=on_fail, on_sent=on_sent, markup=kb))
+
+    async def _not_sent(self, uid: int, items: list[StoredMessage]) -> None:
+        """Не дошло (нет связи, бота остановили): отметку «отправлено» снимаем и пробуем позже."""
+        for m in items:
+            await self.db.unreserve_sent(uid, m.text_hash)
+        await self.db.requeue((m.chat_id, m.message_id) for m in items)
 
     async def card(self, user: User, m: StoredMessage, info: Analysis | None = None, nav=None):
         """Карточка вакансии: (текст, кнопки, ссылка). nav — кнопки листания, если открыта из списка."""
@@ -490,16 +522,14 @@ class VacancyService:
             await self.db.incr("vacancies_sent", len(items))
 
         async def on_fail():
-            for m in items:
-                await self.db.unreserve_sent(user.id, m.text_hash)
+            await self._not_sent(user.id, items)
 
         self.sender.put(Outgoing(user.id, "\n".join(lines), on_sent=on_sent, on_fail=on_fail,
                                  markup=markup([[btn("👀 Смотреть по одной", "n:b:o:pack:0", BLUE)]])))
 
-    async def _filter_by_ai(self, uid: int, items: list[StoredMessage], users: dict[int, User],
+    async def _filter_by_ai(self, user: User, items: list[StoredMessage],
                             infos: dict[str, Analysis | None]) -> list[StoredMessage]:
         keep = []
-        user = users.get(uid)
         for m in items:
             info = infos.get(m.text_hash)
             if not self.passes_ai(user, info):
@@ -519,9 +549,37 @@ class VacancyService:
         return sal is None or sal.high >= user.min_salary
 
     async def deliver(self, msgs: list[StoredMessage], backlog: bool = False) -> int:
-        """Разослать вакансии всем, кому они подходят. backlog=True — после простоя."""
+        """Разослать вакансии всем, кому они подходят. backlog=True — после простоя.
+        Сорвалось на середине — вакансии остаются неразосланными, и resend_unsent() попробует ещё раз."""
         if not msgs:
             return 0
+        refs = {(m.chat_id, m.message_id) for m in msgs}
+        self._in_work |= dict.fromkeys(refs, time.monotonic())
+        try:
+            total = await self._deliver(msgs, backlog)
+            await self.db.delivered(refs)
+            return total
+        except Exception:
+            await self.db.requeue(refs)
+            raise
+        finally:
+            for ref in refs:
+                self._in_work.pop(ref, None)
+
+    async def resend_unsent(self) -> int:
+        """Раз в минуту и сразу после запуска: вакансии, которые не успели разослать (бот перезапустили, не было связи).
+        Кто свою уже получил, второй раз не получит."""
+        since = now() - self.lookback_days * 86400
+        self._in_work = {ref: t for ref, t in self._in_work.items() if time.monotonic() - t < 3600}
+        msgs = [m for m in await self.db.unsent(since, now() if self._started else None)
+                if (m.chat_id, m.message_id) not in self._in_work]
+        self._started = True
+        if not msgs:
+            return 0
+        await self.db.note_try([(m.chat_id, m.message_id) for m in msgs])
+        return await self.deliver(msgs, backlog=True)
+
+    async def _deliver(self, msgs: list[StoredMessage], backlog: bool) -> int:
         filters = await self.db.active_filters()
         matches = await self.find_matches(msgs, filters)
         if not matches:
@@ -534,26 +592,32 @@ class VacancyService:
             self.outreach.notice()                  # автомат владельца смотрит новую вакансию сразу
         total = 0
         for uid, items in matches.items():
-            user = users.get(uid)
-            if user is None:
+            if uid not in users:
                 continue
-            hold = self.holds(user)
-            items = await self._filter_by_ai(uid, items, users, infos)
-            if backlog:
-                items = items[-self.max_backlog:]   # самые свежие
-            if len(items) >= PACK_FROM and not hold:
-                items = [m for m in items if await self.db.reserve_sent(uid, m)]
-                if items:
-                    await self._send_pack(user, items, f"🗂 <b>Пока меня не было, нашлось {len(items)} "
-                                                       f"{plural(len(items))}</b>" if backlog else
-                                          f"📬 <b>{len(items)} {plural(len(items), 'новая', 'новые', 'новых')} "
-                                          f"{plural(len(items))}</b>")
-                total += len(items)
-                continue
-            for m in items:
-                if await self._enqueue(user, m, infos.get(m.text_hash), hold=hold):
-                    total += 1
+            try:
+                total += await self._deliver_to(users[uid], items, infos, backlog)
+            except Exception:                      # у одного человека не вышло — остальные получают своё
+                log.exception("Не удалось разослать вакансии одному из людей")
+                await self._not_sent(uid, items)
         return total
+
+    async def _deliver_to(self, user: User, items: list[StoredMessage], infos: dict[str, Analysis | None],
+                          backlog: bool) -> int:
+        hold = self.holds(user)
+        items = await self._filter_by_ai(user, items, infos)
+        if items:
+            self._outdated.add(user.id)
+        if backlog:
+            items = items[-self.max_backlog:]   # самые свежие
+        if len(items) >= PACK_FROM and not hold:
+            items = [m for m in items if await self.db.reserve_sent(user.id, m)]
+            if items:
+                await self._send_pack(user, items, f"🗂 <b>Пока меня не было, нашлось {len(items)} "
+                                                   f"{plural(len(items))}</b>" if backlog else
+                                      f"📬 <b>{len(items)} {plural(len(items), 'новая', 'новые', 'новых')} "
+                                      f"{plural(len(items))}</b>")
+            return len(items)
+        return sum([await self._enqueue(user, m, infos.get(m.text_hash), hold=hold) for m in items])
 
     # ---------- «🔎 Вакансии»: список и карточки ----------
     def forget_feed(self, uid: int) -> None:
@@ -572,7 +636,8 @@ class VacancyService:
                     i.hidden = i.hidden or i.text_hash == text_hash
 
     async def feed(self, uid: int, mode: str = "date", fresh: bool = False) -> Feed:
-        """Подходящие вакансии за неделю. Новые оценивает AI (пачками), остальное берётся из базы."""
+        """Подходящие вакансии за неделю. Новые оценивает AI (пачками), остальное берётся из базы.
+        Собранный список держим час: иначе номера съезжали бы, пока человек листает."""
         if mode == "pack" and (uid, "pack") in self._feeds:
             return self._feeds[(uid, "pack")]
         key = (uid, "saved" if mode == "saved" else "all")
@@ -586,15 +651,16 @@ class VacancyService:
             if mode == "saved":
                 msgs = await self.db.list_saved(uid, FEED_LIMIT)
             else:
+                self._outdated.discard(uid)
                 flt = await self.db.get_filter(uid)
                 msgs = await self.matching(flt, limit=FEED_LIMIT, skip=await self.db.disliked_hashes(uid))
                 await self.batch_scores(user, msgs[::-1])
-            items = []
+            items, held = [], await self.db.pending_hashes(uid)
             for m in msgs:
                 info = await self.cached_info(m, user)
                 if mode != "saved" and not (self.passes_ai(user, info) and self.passes_salary(user, info, m.text)):
                     continue
-                items.append(await self._feed_item(uid, m, info, new=not await self.db.was_sent(uid, m)))
+                items.append(await self._feed_item(uid, m, info, new=await self._unseen(uid, m, held)))
             if len(self._feeds) > 500:
                 self._feeds.clear()
             self._feeds[key] = Feed(items, time.monotonic())
@@ -605,26 +671,36 @@ class VacancyService:
         got = self._feeds.get((uid, "all"))
         return bool(got) and time.monotonic() - got.at < FEED_FRESH
 
+    def feed_outdated(self, uid: int) -> bool:
+        """Человек открывает список из меню: пришло то, чего в нём ещё нет, или он собран больше 5 минут назад."""
+        got = self._feeds.get((uid, "all"))
+        return uid in self._outdated or got is not None and time.monotonic() - got.at > FEED_REOPEN
+
+    async def _unseen(self, uid: int, m: StoredMessage, held: set[str]) -> bool:
+        """Человек эту вакансию ещё не видел: не присылали или отложили до утра (held — что у него отложено)."""
+        return m.text_hash in held or not await self.db.was_sent(uid, m)
+
     async def _feed_item(self, uid: int, m: StoredMessage, info: Analysis | None, new: bool) -> FeedItem:
         score = info.scores.get(uid, (None, ""))[0] if info else None
         return FeedItem(m.chat_id, m.message_id, m.text_hash, m.date, brief(m, info), await self._link(m), score,
                         is_new=new)
 
     async def mark_seen(self, uid: int, items: list[FeedItem]) -> None:
-        """Показали в списке — отдельным сообщением уже не пришлём."""
+        """Показали в списке — отдельным сообщением (или утром, если вакансия отложена) уже не пришлём."""
         for i in items:
             if i.is_new:
                 m = await self.db.get_message(i.chat_id, i.message_id)
                 if m:
                     await self.db.reserve_sent(uid, m)
+                    await self.db.drop_pending(uid, m.text_hash)
 
     async def count_new(self, user: User) -> int:
         """Сколько подходящих вакансий человек ещё не видел (для главного экрана, без запросов к AI)."""
         msgs = await self.matching(await self.db.get_filter(user.id), limit=FEED_LIMIT,
                                    skip=await self.db.disliked_hashes(user.id))
-        n = 0
+        n, held = 0, await self.db.pending_hashes(user.id)
         for m in msgs:
-            if await self.db.was_sent(user.id, m):
+            if not await self._unseen(user.id, m, held):
                 continue
             info = await self.cached_info(m, user)
             known = not user.profile or bool(info and info.scores)
@@ -647,7 +723,7 @@ class VacancyService:
                 continue
             if uid not in waiting:
                 continue
-            items = (await self.db.take_pending(uid))[-self.max_backlog:]
+            items = (await self.db.take_pending(uid, now() - self.lookback_days * 86400))[-self.max_backlog:]
             if not items:
                 continue
             n = len(items)
@@ -655,12 +731,17 @@ class VacancyService:
             title = f"📬 <b>Подборка для вас: {n} {plural(n)}</b>" if scheduled else \
                     f"🌅 <b>Доброе утро! За ночь {found}</b>"
             total += n
-            if n >= PACK_FROM:
-                await self._send_pack(user, items, title)
-                continue
-            self.sender.put(Outgoing(uid, title + " 👇"))
-            for m in items:
-                await self._send_card(user, m)
+            try:
+                if n >= PACK_FROM:
+                    await self._send_pack(user, items, title)
+                    continue
+                self.sender.put(Outgoing(uid, title + " 👇"))
+                while items:
+                    await self._send_card(user, items[0])
+                    items.pop(0)
+            except Exception:                      # у одного человека не вышло — остальные ждать не должны
+                log.exception("Не удалось отправить отложенное")
+                await self._not_sent(uid, items)
         return total
 
     async def send_digest(self, uid: int) -> bool:
@@ -705,19 +786,20 @@ class VacancyService:
         return "\n".join(lines), markup(rows + [[home]])
 
     # ---------- напоминания об откликах ----------
-    async def followup_message(self, uid: int, chat_id: int, message_id: int, stage: str, applied_at: int) -> bool:
+    async def followup_message(self, uid: int, chat_id: int, message_id: int, stage: str, applied_at: int,
+                               on_fail=None) -> bool:
         m = await self.db.get_message(chat_id, message_id)
         if m is None:
             return False
         title = escape(await self.title_of(m))
         link = await self._link(m)
-        name = f'<a href="{link}">{title}</a>' if link else f"<b>{title}</b>"
+        name = f'<a href="{escape(link)}">{title}</a>' if link else f"<b>{title}</b>"
         days = max(1, (self.clock() - applied_at) // 86400)
         if stage == "interview":
             text = f"🎤 Как прошло собеседование?\n{name}"
         else:
             text = f"⏰ {days} {day_word(days)} назад вы откликнулись:\n{name}\n\nВам ответили?"
-        self.sender.put(Outgoing(uid, text, markup=followup_kb(chat_id, message_id, stage)))
+        self.sender.put(Outgoing(uid, text, on_fail=on_fail, markup=followup_kb(chat_id, message_id, stage)))
         return True
 
     async def send_followups(self) -> int:
@@ -729,7 +811,12 @@ class VacancyService:
             await self.db.snooze(r["user_id"], r["chat_id"], r["message_id"], 0)   # спрашиваем один раз
             if r["paused"] or not r["remind"]:
                 continue
-            if await self.followup_message(r["user_id"], r["chat_id"], r["message_id"], r["stage"], r["applied_at"]):
+            ref = (r["user_id"], r["chat_id"], r["message_id"])
+
+            async def again(ref=ref) -> None:      # вопрос не дошёл — спросим через час
+                await self.db.snooze(*ref, now() + 3600)
+
+            if await self.followup_message(*ref, r["stage"], r["applied_at"], on_fail=again):
                 n += 1
                 await self.db.incr("followups_sent")
         return n

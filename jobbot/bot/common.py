@@ -23,6 +23,10 @@ MAX_WORDS_PER_LIST = 100
 ASSETS = Path(__file__).resolve().parent.parent / "assets"
 WELCOME, NEWYEAR = "welcome.jpg", "newyear.jpg"
 
+# Эти кнопки не мешают, если бот ждёт от человека текст: отметки под вакансией, ответ на «Ответили?», язык резюме.
+# Любая другая открывает новый экран — значит, писать передумали (см. UserMiddleware)
+KEEP_WAITING = ("v:", "f:", "noop", "cv:as:")
+
 # Кнопка «n:…» просит открыть экран новым сообщением, а не вместо текущего (под вакансиями и отчётами)
 _as_new: ContextVar[bool] = ContextVar("as_new", default=False)
 
@@ -57,6 +61,11 @@ class UserMiddleware(BaseMiddleware):
         if isinstance(event, CallbackQuery) and (event.data or "").startswith("n:"):
             event = event.model_copy(update={"data": event.data[2:]})
             token = _as_new.set(True)
+        if isinstance(event, CallbackQuery) and data.get("raw_state") and \
+                not (event.data or "").startswith(KEEP_WAITING):
+            # Иначе следующее обычное сообщение молча попало бы, например, в «Обо мне»
+            await data["state"].set_state(None)
+            data["raw_state"] = None
         try:
             return await handler(event, data)
         finally:

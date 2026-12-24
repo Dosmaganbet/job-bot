@@ -44,6 +44,8 @@ sudo find data -type f -exec chmod 600 {} +
 echo "=== 3/5 Сборка и запуск ==="
 # --force-recreate: всегда свежий запуск, чтобы проверка ниже смотрела лог именно этого запуска
 sudo docker compose up -d --build --force-recreate
+# Прошлые версии бота больше не нужны: без уборки они за месяцы занимают весь диск
+sudo docker image prune -f >/dev/null || true
 
 echo "=== 4/5 Состояние ==="
 sudo docker compose ps

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 import re
 import time
@@ -32,9 +33,11 @@ from telethon.errors import (
     UsernameInvalidError,
     UsernameNotOccupiedError,
 )
+from telethon.helpers import add_surrogate, del_surrogate
 
 from .config import Settings
-from .db import Database
+from .db import Database, Source, StoredMessage
+from .reply import PICTURE_MARK, picture
 from .service import Incoming, VacancyService
 
 OCR_MAX_CAPTION = 200          # картинки с длинной подписью не распознаём — текст уже есть
@@ -48,6 +51,10 @@ SYNC_INTERVAL = 300        # раз в 5 минут проверяем, не п�
 PAUSE_BETWEEN_GROUPS = 2   # пауза между группами при чтении истории, секунд
 HISTORY_WAIT = 1           # пауза между порциями истории (по 100 сообщений), секунд
 MAX_HISTORY_PER_GROUP = 3000
+LONG_FLOOD = 300           # Telegram просит ждать дольше (секунд) — заканчиваем обход, продолжим в следующий раз
+FAILS_TO_REPORT = 3        # столько проверок подряд группа не прочиталась — показываем ошибку админу
+POSTPONED_KEY = "postponed_pictures"
+MAX_HIDDEN_LINKS = 5       # сколько спрятанных под словами ссылок дописать в текст вакансии
 
 FATAL_AUTH = (AuthKeyUnregisteredError, AuthKeyDuplicatedError, SessionRevokedError, UserDeactivatedError)
 LOST_ACCESS = (ChannelPrivateError, ChatForbiddenError, ChannelInvalidError)
@@ -66,6 +73,43 @@ def candidate_names(text: str, urls: list[str] = ()) -> set[str]:
             if not name.endswith("bot"):
                 names.add(name)
     return names
+
+
+# ссылка на человека или сайт — но не на пост, приглашение в группу или папку
+_USEFUL_LINK = re.compile(r"(?:https?://)?(?:t|telegram)\.me/(?P<name>\w+)/?(?:\?\S*)?$|https?://(?!(?:t|telegram)\.me/)\S+$",
+                          re.I)
+# «Наш канал», «Подписаться», «Реклама»: по таким ссылкам на вакансию не откликаются
+_FOOTER = re.compile(r"канал|подпис|\bчат|групп|паблик|реклам|все вакансии|больше вакансий|каналға|жазыл|channel|subscribe|"
+                     r"\bjoin\b|\bchat\b|instagram|инстаграм", re.I)
+
+
+def with_links(text: str, entities, own: str = "") -> str:
+    """Дописывает в текст ссылки, спрятанные под словами: «Откликнуться» → «Откликнуться (https://t.me/hr_anna)».
+    Иначе ни AI, ни владелец не увидят, куда писать. own — @имя самой группы: ссылка на неё не нужна."""
+    raw, low = add_surrogate(text), text.lower()    # Telegram считает позиции в UTF-16: эмодзи — два знака
+    found: dict[str, int] = {}
+    for e in entities or []:
+        if not isinstance(e, types.MessageEntityTextUrl):
+            continue
+        url = re.sub(r"^tg://resolve\?domain=(\w+)$", r"https://t.me/\1", e.url)
+        m = _USEFUL_LINK.match(url)
+        if not m or len(url) > 200 or url in found or _FOOTER.search(raw[e.offset:e.offset + e.length]):
+            continue
+        name = (m["name"] or "").lower()
+        if re.sub(r"^https?://(?:www\.)?|/$", "", url).lower() in low or name and (name == own.lower() or f"@{name}" in low):
+            continue                                # эту ссылку в тексте и так видно
+        found[url] = e.offset + e.length
+    for url, end in sorted(list(found.items())[:MAX_HIDDEN_LINKS], key=lambda x: x[1], reverse=True):
+        end = len(raw[:end].rstrip())
+        raw = f"{raw[:end]} ({url}){raw[end:]}"
+    return del_surrogate(raw)
+
+
+def with_picture(caption: str, found: str) -> str:
+    """Подпись к картинке и текст, который AI прочитал на ней."""
+    if not found:
+        return caption
+    return f"{caption}\n\n{PICTURE_MARK}\n{found}" if caption else f"{PICTURE_MARK}\n{found}"
 
 
 class ReaderError(Exception):
@@ -139,7 +183,10 @@ class Reader:
         self._alerts: dict[str, float] = {}
         self._sync_lock = asyncio.Lock()
         self._no_text: dict[tuple[int, int], bool] = {}       # картинки, на которых нет вакансии
-        self._postponed: dict[tuple[int, int], object] = {}   # картинки, которые пока нечем прочитать
+        self._postponed: dict[tuple[int, int], int] = {}      # картинки, которые пока нечем прочитать → их время
+        self._postponed_loaded = False
+        self._albums: dict[int, bool] = {}     # альбомы, где вакансия уже описана в подписи к одной из картинок
+        self._fails: dict[int, int] = {}       # сколько проверок подряд группа не читается
         self.client.add_event_handler(self._on_new, events.NewMessage())
         self.client.add_event_handler(self._on_edit, events.MessageEdited())
 
@@ -156,47 +203,89 @@ class Reader:
 
     # ---------- события в реальном времени ----------
     def _to_incoming(self, msg) -> Incoming:
-        return Incoming(msg.chat_id, msg.id, int(msg.date.timestamp()), msg.message or "")
+        own = getattr(getattr(msg, "chat", None), "username", None) or ""
+        return Incoming(msg.chat_id, msg.id, int(msg.date.timestamp()),
+                        with_links(msg.message or "", getattr(msg, "entities", None), own))
 
+    def _cutoff(self) -> datetime:
+        """Что старше, то уже не новость."""
+        return datetime.now(timezone.utc) - timedelta(days=self.settings.lookback_days)
+
+    # ---------- картинки, которые пока нечем прочитать ----------
     def _postpone(self, msg) -> None:
         """Gemini на паузе: прочитаем картинку позже, а не потеряем вакансию."""
         if not self.service.ai_on or not self.service.ai.llm.has_vision():
             return
-        self._postponed[(msg.chat_id, msg.id)] = msg
+        self._postponed[(msg.chat_id, msg.id)] = int(msg.date.timestamp())
         while len(self._postponed) > OCR_POSTPONED:
             del self._postponed[next(iter(self._postponed))]
 
-    async def _read_postponed(self) -> list:
-        """Читает отложенные картинки, когда лимит восстановился. Возвращает новые вакансии."""
-        cutoff = datetime.now(timezone.utc) - timedelta(days=self.settings.lookback_days)
-        out = []
+    async def _save_postponed(self) -> None:
+        """Список переживает перезапуск бота."""
+        await self.db.kv_set(POSTPONED_KEY, json.dumps([[*key, at] for key, at in self._postponed.items()]))
+
+    async def _load_postponed(self) -> None:
+        if self._postponed_loaded:
+            return
+        self._postponed_loaded = True
+        with contextlib.suppress(ValueError, TypeError):
+            for chat_id, message_id, at in json.loads(await self.db.kv_get(POSTPONED_KEY, "[]")):
+                self._postponed.setdefault((chat_id, message_id), at)
+
+    async def _read_postponed(self, fresh: list[StoredMessage]) -> None:
+        """Читает отложенные картинки, когда лимит восстановился. Новые вакансии складывает в fresh."""
+        await self._load_postponed()
+        cutoff = self._cutoff().timestamp()
         for key in list(self._postponed)[:OCR_RETRY_PER_SYNC]:
             if not self.service.vision_ready():
                 break
-            msg = self._postponed.pop(key)
-            if msg.date < cutoff or msg.chat_id not in self.source_ids:
-                continue
-            m = await self.service.ingest(await self._incoming(msg, again=True))
-            if m:
-                out.append(m)
-        return out
+            chat_id, message_id = key
+            at = self._postponed.pop(key)
+            stored = await self.db.get_message(chat_id, message_id)
+            if at >= cutoff and chat_id in self.source_ids and not (stored and PICTURE_MARK in stored.text):
+                try:
+                    # берём сообщение заново: ссылка на файл в старом через несколько часов перестаёт работать
+                    msg = await self.client.get_messages(await self._entity(chat_id), ids=message_id)
+                    m = await self.service.ingest(await self._incoming(msg, again=True)) if msg else None
+                    if m:
+                        fresh.append(m)
+                except FloodWaitError:
+                    self._postponed[key] = at          # дело не в картинке: попробуем в следующий раз
+                    break
+                except FATAL_AUTH + (ConnectionError,):
+                    self._postponed[key] = at
+                    raise
+                except Exception as e:
+                    log.warning("Отложенная картинка не прочиталась: %s", type(e).__name__)
+            await self._save_postponed()
 
     async def _incoming(self, msg, again: bool = False) -> Incoming:
         """Как _to_incoming, но вакансии-картинки (баннер без текста) прогоняет через распознавание текста."""
         inc = self._to_incoming(msg)
         key = (inc.chat_id, inc.message_id)
-        if not getattr(msg, "photo", None) or len(inc.text) >= OCR_MAX_CAPTION or key in self._no_text:
+        album = getattr(msg, "grouped_id", None)
+        if album and len(inc.text) >= OCR_MAX_CAPTION:
+            self._albums[album] = True
+            if len(self._albums) > OCR_REMEMBER:
+                del self._albums[next(iter(self._albums))]
+        if not getattr(msg, "photo", None) or len(inc.text) >= OCR_MAX_CAPTION or key in self._no_text or \
+                album in self._albums:
             return inc
         stored = None if again else await self.db.get_message(inc.chat_id, inc.message_id)
-        if stored is not None:      # уже распознавали — второй раз не тратим лимит
-            return Incoming(inc.chat_id, inc.message_id, inc.date, stored.text)
+        if stored is not None:      # уже распознавали — второй раз не тратим лимит, но подпись могли изменить
+            inc.text = with_picture(inc.text, picture(stored.text).strip())
+            return inc
         if not self.service.vision_ready():
             self._postpone(msg)
+            await self._save_postponed()
             return inc
         try:
             data = await self.client.download_media(msg, file=bytes)
         except Exception as e:
             log.warning("Не удалось скачать картинку: %s", type(e).__name__)
+            if not again:                    # ещё одна попытка — при следующей проверке групп
+                self._postpone(msg)
+                await self._save_postponed()
             return inc
         if not data or len(data) > OCR_MAX_BYTES:
             return inc
@@ -204,13 +293,14 @@ class Reader:
         if len(found) < 20:
             if not found and not self.service.vision_ready():
                 self._postpone(msg)          # лимит кончился как раз на этой картинке
+                await self._save_postponed()
             else:
                 self._no_text[key] = True    # просто картинка: больше её не читаем
                 if len(self._no_text) > OCR_REMEMBER:
                     del self._no_text[next(iter(self._no_text))]
             return inc
-        text = f"{inc.text}\n\n🖼 Текст с картинки:\n{found}" if inc.text else f"🖼 Текст с картинки:\n{found}"
-        return Incoming(inc.chat_id, inc.message_id, inc.date, text)
+        inc.text = with_picture(inc.text, found)
+        return inc
 
     async def _collect(self, msg) -> None:
         """Запоминает публичные группы, на которые ссылается сообщение или откуда оно переслано."""
@@ -230,30 +320,34 @@ class Reader:
     async def _on_new(self, event) -> None:
         if event.chat_id not in self.source_ids or event.message.action:
             return
-        await self._collect(event.message)
+        await self._handle(event)
+
+    async def _on_edit(self, event) -> None:
+        """Текст изменился — возможно, теперь вакансия подходит кому-то ещё. Telegram присылает «правку» и когда под
+        сообщением просто поставили реакцию, даже если вакансии уже месяц: старое не рассылаем."""
+        if event.chat_id not in self.source_ids or event.message.action:
+            return
+        old = event.message.date < self._cutoff()
+        if old and await self.db.get_message(event.chat_id, event.message.id) is None:
+            return
+        await self._handle(event, send=not old)
+
+    async def _handle(self, event, send: bool = True) -> None:
         try:
             m = await self.service.ingest(await self._incoming(event.message))
             if m:
-                await self.service.deliver([m])
+                await (self.service.deliver([m]) if send else self.service.skip(m))
         except Exception as e:
-            log.exception("Ошибка при обработке нового сообщения")
+            log.exception("Ошибка при обработке сообщения")
             try:
                 src = await self.db.get_source(event.chat_id)
             except Exception:
                 src = None
-            self.alert("handler", "Ошибка при обработке сообщения из «"
-                       f"{src.title if src else event.chat_id}»: {type(e).__name__}: {str(e)[:200]}. "
-                       "Остальные сообщения обрабатываются как обычно.")
+            self._bad_message(src.title if src else str(event.chat_id), e)
 
-    async def _on_edit(self, event) -> None:
-        if event.chat_id not in self.source_ids:
-            return
-        try:
-            m = await self.service.ingest(await self._incoming(event.message))
-            if m:  # текст изменился — возможно, теперь вакансия подходит кому-то ещё
-                await self.service.deliver([m])
-        except Exception:
-            log.exception("Ошибка при обработке отредактированного сообщения")
+    def _bad_message(self, title: str, e: Exception) -> None:
+        self.alert("handler", f"Ошибка при обработке сообщения из «{title}»: {type(e).__name__}: {str(e)[:200]}. "
+                              "Остальные сообщения обрабатываются как обычно.")
 
     # ---------- подтягивание пропущенного ----------
     async def _entity(self, chat_id: int):
@@ -266,7 +360,7 @@ class Reader:
 
     async def fetch_missed(self, chat_id: int, last_id: int) -> list:
         """Сообщения новее last_id, но не старше LOOKBACK_DAYS дней (от старых к новым)."""
-        cutoff = datetime.now(timezone.utc) - timedelta(days=self.settings.lookback_days)
+        cutoff = self._cutoff()
         entity = await self._entity(chat_id)
         out = []
         # Идём от новых к старым и останавливаемся на границе — так не читаем лишнюю историю.
@@ -280,39 +374,81 @@ class Reader:
         return out
 
     async def sync_all(self, backlog: bool) -> int:
-        """Проходит по всем группам-источникам и забирает то, что пропустили."""
+        """Проходит по всем группам-источникам и забирает то, что пропустили. Связь оборвалась посередине — то, что
+        уже собрали, всё равно рассылаем."""
         async with self._sync_lock:
             await self.reload_sources()
-            fresh = await self._read_postponed()
-            for src in await self.db.list_sources():
-                for attempt in range(2):
-                    try:
-                        msgs = await self.fetch_missed(src.chat_id, src.last_message_id)
-                        for msg in msgs:
-                            await self._collect(msg)
-                            m = await self.service.ingest(await self._incoming(msg))
-                            if m:
-                                fresh.append(m)
-                            await self.db.update_source_progress(src.chat_id, msg.id)   # и без текста — прочитано
-                        if src.last_error:
-                            await self.db.set_source_error(src.chat_id, None)
+            fresh: list[StoredMessage] = []
+            broken: Exception | None = None
+            try:
+                await self._read_postponed(fresh)
+                for src in await self.db.list_sources():
+                    if not await self._sync_group(src, fresh):
                         break
-                    except FloodWaitError as e:
-                        log.warning("FloodWait %s с при чтении «%s» — жду", e.seconds, src.title)
-                        await asyncio.sleep(e.seconds + 1)
-                    except LOST_ACCESS + (ValueError,) as e:
-                        err = "нет доступа к группе (аккаунт удалён из группы или группа закрыта)"
-                        log.warning("«%s»: %s (%s)", src.title, err, type(e).__name__)
-                        if src.last_error != err:
-                            await self.db.set_source_error(src.chat_id, err)
-                            self.service.notify_admin(f"Читатель потерял доступ к группе «{src.title}»: {err}")
-                        break
-                await asyncio.sleep(PAUSE_BETWEEN_GROUPS)
+                    await asyncio.sleep(PAUSE_BETWEEN_GROUPS)
+            except Exception as e:
+                broken = e
             fresh.sort(key=lambda m: m.date)
             sent = await self.service.deliver(fresh, backlog=backlog)
             if fresh:
                 log.info("Подтянуто сообщений: %s, поставлено в отправку вакансий: %s", len(fresh), sent)
+            if broken:
+                raise broken
             return sent
+
+    async def _sync_group(self, src: Source, fresh: list[StoredMessage]) -> bool:
+        """Читает одну группу, новое складывает в fresh. Её ошибка не мешает остальным группам.
+        False — Telegram просит долгую паузу: обход пора закончить."""
+        for _ in range(2):
+            try:
+                msgs = await self.fetch_missed(src.chat_id, src.last_message_id)
+                break
+            except FloodWaitError as e:
+                log.warning("FloodWait %s с при чтении «%s»", e.seconds, src.title)
+                if e.seconds > LONG_FLOOD:
+                    return False
+                await asyncio.sleep(e.seconds + 1)
+            except FATAL_AUTH + (ConnectionError,):
+                raise
+            except LOST_ACCESS + (ValueError,) as e:
+                # «Request was unsuccessful» — так Telethon говорит о сбое на стороне Telegram, а не о потере доступа
+                if isinstance(e, ValueError) and "unsuccessful" in str(e):
+                    await self._group_failed(src, e)
+                    return True
+                err = "нет доступа к группе (аккаунт удалён из группы или группа закрыта)"
+                log.warning("«%s»: %s (%s)", src.title, err, type(e).__name__)
+                if src.last_error != err:
+                    await self.db.set_source_error(src.chat_id, err)
+                    self.service.notify_admin(f"Читатель потерял доступ к группе «{src.title}»: {err}")
+                return True
+            except Exception as e:
+                await self._group_failed(src, e)
+                return True
+        else:
+            return True                 # дважды попросили подождать — вернёмся к группе при следующей проверке
+        self._fails.pop(src.chat_id, None)
+        if src.last_error:
+            await self.db.set_source_error(src.chat_id, None)
+        for msg in msgs:
+            try:
+                await self._collect(msg)
+                m = await self.service.ingest(await self._incoming(msg))
+                if m:
+                    fresh.append(m)
+            except Exception as e:      # одно сообщение не обработалось — остальные из-за него не ждут
+                log.exception("Ошибка при обработке сообщения из «%s»", src.title)
+                self._bad_message(src.title, e)
+            # Отметку «прочитано до этого места» двигает только проверка групп: если событие о сообщении потерялось,
+            # а следующее пришло, проверка всё равно найдёт пропущенное
+            await self.db.update_source_progress(src.chat_id, msg.id)
+        return True
+
+    async def _group_failed(self, src: Source, e: Exception) -> None:
+        """Разовый сбой — попробуем через 5 минут. Не читается несколько раз подряд — показываем админу."""
+        log.warning("«%s» сейчас не читается: %s: %s", src.title, type(e).__name__, str(e)[:200])
+        self._fails[src.chat_id] = self._fails.get(src.chat_id, 0) + 1
+        if self._fails[src.chat_id] >= FAILS_TO_REPORT:
+            await self.db.set_source_error(src.chat_id, f"не читается, пробую каждые 5 минут ({type(e).__name__})")
 
     # ---------- главный цикл ----------
     async def run(self) -> None:

@@ -40,6 +40,9 @@ class FakeClient:
     async def get_dialogs(self):
         return []
 
+    async def get_messages(self, entity, ids):
+        return next((m for m in self.history.get(entity, []) if m.id == ids), None)
+
     async def iter_messages(self, entity, min_id=0, wait_time=None, limit=None):
         self.history_requests += 1
         for m in sorted(self.history.get(entity, []), key=lambda m: -m.id):   # от новых к старым

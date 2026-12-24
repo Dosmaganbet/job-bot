@@ -5,6 +5,7 @@ import asyncio
 import contextlib
 import logging
 import re
+import signal
 import sqlite3
 import time
 from html import unescape
@@ -13,12 +14,15 @@ from aiogram import Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.exceptions import (
+    TelegramAPIError,
     TelegramBadRequest,
     TelegramForbiddenError,
     TelegramNetworkError,
+    TelegramNotFound,
     TelegramUnauthorizedError,
 )
 from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.methods import GetUpdates
 from aiogram.types import (
     BotCommand,
     BotCommandScopeChat,
@@ -50,6 +54,7 @@ from .theme import EFFECT_PARTY
 log = logging.getLogger(__name__)
 
 HEARTBEAT_EVERY = 60
+CONNECT_RETRY = 5          # Telegram не ответил при запуске: через сколько секунд повторить (дальше — вдвое дольше)
 CLEANUP_EVERY = 6 * 3600
 
 
@@ -120,7 +125,7 @@ async def heartbeat(db: Database, started_at: int, live: Liveness | None = None)
         try:
             await db.heartbeat(started_at)
             if live:
-                live.touch()
+                live.touch("база")
         except Exception:
             log.exception("Не удалось записать отметку «онлайн»")
         await asyncio.sleep(HEARTBEAT_EVERY)
@@ -138,26 +143,35 @@ async def cleanup(db: Database, days: int) -> None:
 
 
 async def morning_tick(db: Database, service: VacancyService, settings: Settings) -> None:
-    """Раз в минуту: отложенное за ночь и подборки, утренний топ-5, «Ответили?», итоги недели,
-    срок доступа, поздравление с Новым годом."""
+    """Раз в минуту: то, что не успели разослать, отложенное за ночь и подборки, утренний топ-5, «Ответили?»,
+    итоги недели, срок доступа, поздравление с Новым годом. Одно не вышло — остальное всё равно выполняется."""
     day, hour = service.local_day(), service.local_hour()
-    n = await service.flush_pending()
-    if n:
-        log.info("Отложенное и подборки: отправлено %s вакансий", n)
-    if hour >= settings.digest_hour and await db.kv_get("digest_day") != day:
-        await send_digests(db, service, day)
-    await service.send_followups()
-    await service.access_tick()
-    await newyear.greet_new_year(db, service)
-    weekday = time.gmtime(service.clock() + service.tz_offset * 3600).tm_wday
-    if weekday == 6 and hour >= settings.weekly_hour and await db.kv_get("weekly_day") != day:
-        await db.kv_set("weekly_day", day)
-        for u in (await db.active_users()).values():
-            if u.weekly:
-                try:
-                    await service.send_weekly(u.id)
-                except Exception:
-                    log.exception("Итоги недели для %s не собрались", u.id)
+
+    async def digests() -> None:
+        if hour >= settings.digest_hour and await db.kv_get("digest_day") != day:
+            await send_digests(db, service, day)
+
+    async def weekly() -> None:
+        weekday = time.gmtime(service.clock() + service.tz_offset * 3600).tm_wday
+        if weekday == 6 and hour >= settings.weekly_hour and await db.kv_get("weekly_day") != day:
+            await db.kv_set("weekly_day", day)
+            for u in (await db.active_users()).values():
+                if u.weekly:
+                    try:
+                        await service.send_weekly(u.id)
+                    except Exception:
+                        log.exception("Итоги недели для %s не собрались", u.id)
+
+    for what, job in (("неразосланные вакансии", service.resend_unsent), ("отложенное", service.flush_pending),
+                      ("топ-5", digests), ("«Ответили?»", service.send_followups),
+                      ("срок доступа", service.access_tick), ("Новый год", lambda: newyear.greet_new_year(db, service)),
+                      ("итоги недели", weekly)):
+        try:
+            n = await job()
+            if n:
+                log.info("Отправлено (%s): %s", what, n)
+        except Exception:
+            log.exception("Не вышло отправить (%s)", what)
 
 
 async def send_digests(db: Database, service: VacancyService, day: str) -> None:
@@ -261,9 +275,34 @@ async def set_commands(bot: Bot, admin_id: int) -> None:
         await bot.set_my_short_description(SHORT_DESCRIPTION)
 
 
+def stop_gently() -> None:
+    """При обновлении Docker просит бота остановиться (SIGTERM). Если не слушать, через 10 секунд он убивает бота
+    на полуслове, и всё, что ждало отправки, теряется."""
+    with contextlib.suppress(NotImplementedError):          # в Windows такого сигнала нет
+        asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, asyncio.current_task().cancel)
+
+
+def watch_polling(bot: Bot, live: Liveness) -> None:
+    """Отмечает, что Telegram отвечает на запросы новых сообщений: зависший опрос иначе никто не заметит."""
+    async def middleware(make_request, bot: Bot, method):
+        result = await make_request(bot, method)
+        if isinstance(method, GetUpdates):
+            live.touch("Telegram")
+        return result
+    bot.session.middleware(middleware)
+
+
 async def run(settings: Settings) -> None:
+    stop_gently()
     db = Database(settings.db_path)
-    await db.connect()
+    try:
+        await db.connect()
+        await work(settings, db)
+    finally:             # пока база открыта, процесс не завершится: упавший бот висел бы, и Docker его не перезапустил бы
+        await db.close()
+
+
+async def work(settings: Settings, db: Database) -> None:
     bot = Bot(settings.bot_token, default=DefaultBotProperties(
         parse_mode=ParseMode.HTML, link_preview=LinkPreviewOptions(is_disabled=True)))
 
@@ -305,27 +344,27 @@ async def run(settings: Settings) -> None:
     await outreach.load()
     dp = build_dispatcher(db=db, settings=settings, service=service, reader=reader, sender=sender, outreach=outreach)
 
-    delay = 5
+    delay = CONNECT_RETRY
     while True:
         try:
             me = await bot.get_me()
             break
-        except TelegramUnauthorizedError:
+        except (TelegramUnauthorizedError, TelegramNotFound):
             log.error("Неверный BOT_TOKEN в файле .env. Проверьте токен у @BotFather.")
             await bot.session.close()
-            await db.close()
             return
-        except TelegramNetworkError as e:
-            log.warning("Нет связи с Telegram (%s). Повтор через %s с", e, delay)
+        except TelegramAPIError as e:             # нет связи, сбой на стороне Telegram, «слишком часто»
+            log.warning("Telegram не отвечает (%s). Повтор через %s с", e, delay)
             await asyncio.sleep(delay)
             delay = min(delay * 2, 300)
     log.info("Бот @%s запущен", me.username)
     try:
         await set_commands(bot, settings.admin_id)
-    except (TelegramNetworkError, TelegramBadRequest) as e:
+    except Exception as e:
         log.warning("Не удалось обновить список команд бота — не страшно: %s", e)
 
-    live = Liveness()
+    live = Liveness("база", "Telegram")
+    watch_polling(bot, live)
     tasks = [
         asyncio.create_task(sender.run(), name="sender"),
         asyncio.create_task(reader.run(), name="reader"),
@@ -368,5 +407,4 @@ async def run(settings: Settings) -> None:
         if left:
             log.info("Не успел отправить вакансий: %s — отправлю после запуска", left)
         await bot.session.close()
-        await db.close()
         log.info("Бот остановлен")
