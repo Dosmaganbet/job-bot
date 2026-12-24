@@ -187,6 +187,7 @@ class Reader:
         self._postponed_loaded = False
         self._albums: dict[int, bool] = {}     # альбомы, где вакансия уже описана в подписи к одной из картинок
         self._fails: dict[int, int] = {}       # сколько проверок подряд группа не читается
+        self._lost: set[int] = set()           # группы без доступа, о которых в логе уже написано
         self.client.add_event_handler(self._on_new, events.NewMessage())
         self.client.add_event_handler(self._on_edit, events.MessageEdited())
 
@@ -416,7 +417,9 @@ class Reader:
                     await self._group_failed(src, e)
                     return True
                 err = "нет доступа к группе (аккаунт удалён из группы или группа закрыта)"
-                log.warning("«%s»: %s (%s)", src.title, err, type(e).__name__)
+                if src.chat_id not in self._lost:       # в лог — один раз, а не каждые 5 минут
+                    self._lost.add(src.chat_id)
+                    log.warning("«%s»: %s (%s)", src.title, err, type(e).__name__)
                 if src.last_error != err:
                     await self.db.set_source_error(src.chat_id, err)
                     self.service.notify_admin(f"Читатель потерял доступ к группе «{src.title}»: {err}")
@@ -427,6 +430,7 @@ class Reader:
         else:
             return True                 # дважды попросили подождать — вернёмся к группе при следующей проверке
         self._fails.pop(src.chat_id, None)
+        self._lost.discard(src.chat_id)
         if src.last_error:
             await self.db.set_source_error(src.chat_id, None)
         for msg in msgs:

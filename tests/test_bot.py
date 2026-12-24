@@ -4,9 +4,11 @@ import asyncio
 import pytest
 from aiogram.methods import SendDocument, SendMessage, SendPhoto
 
+from jobbot import presets as P
+from jobbot.ai import PROFILE_CHARS
 from jobbot.bot import keyboards as kb
 from jobbot.db import now
-from jobbot.filters import EXCLUDE, INCLUDE, REQUIRED
+from jobbot.filters import EXCLUDE, INCLUDE, REQUIRED, UserFilter
 from jobbot.service import Incoming
 
 from .harness import ADMIN, FRIEND, STRANGER, Harness, code_in
@@ -157,6 +159,66 @@ async def test_free_text_without_ai_and_when_ai_is_down(h, ha, fake_ai):
     assert flt.cities == ["almaty", "astana"]
     out = await h.say(FRIEND, "какая сегодня погода на улице скажи")
     assert "Не понял" in out[0]
+
+
+async def test_change_only_the_description(ha, fake_ai):
+    """Дописать график, не трогая слова, город, опыт и зарплату."""
+    await friend(ha, words=("soc", "siem", "эникейщик"))
+    await ha.db.add_words(FRIEND, EXCLUDE, ["курьер"])
+    await ha.db.update_user(FRIEND, cities="almaty", level="intern", wish="Старое описание")
+    await ha.db.set_min_salary(FRIEND, 150_000)
+    await ha.service.refresh_profile(FRIEND)
+    await ha.db.put_score(FRIEND, "старый текст", (await ha.db.get_user(FRIEND)).profile_ver, 9, "оценка по-старому")
+    before = await ha.db.get_filter(FRIEND)
+    await ha.say(FRIEND, "Студент, занят по четвергам, от 900к, в Астане")
+    out = await ha.tap(FRIEND, "Сменить только описание")
+    assert "Мой поиск" in out[-1] and "занят по четвергам" in out[-1]
+    u = await ha.db.get_user(FRIEND)
+    assert u.wish == u.profile == "Ищет: Студент, занят по четвергам, от 900к, в Астане"
+    assert await ha.db.get_filter(FRIEND) == before and before.cities == ["almaty"] and "эникейщик" in before.include
+    assert u.level == "intern" and u.min_salary == 150_000
+    assert not await ha.db.get_scores("старый текст", {FRIEND: u})       # оценит заново, уже зная про четверг
+
+    fake_ai.down = True                                                  # без AI описания нет — менять нечего
+    await ha.say(FRIEND, "водитель в Астане")
+    assert "➕ Добавить к моему поиску" in ha.labels(FRIEND)
+    assert "💬 Сменить только описание" not in ha.labels(FRIEND)
+
+
+async def test_no_description_button_for_a_newcomer(ha):
+    await ha.db.add_user(FRIEND, "Друг")
+    await ha.say(FRIEND, "Ищу стажировку SOC")
+    assert "✅ Всё верно" in ha.labels(FRIEND) and "💬 Сменить только описание" not in ha.labels(FRIEND)
+
+
+async def test_added_wish_is_not_cut_off(ha):
+    await friend(ha)
+    await ha.db.update_user(FRIEND, wish="старое " * 250)
+    await ha.say(FRIEND, "ещё ищу работу модератором, занят по четвергам")
+    await ha.tap(FRIEND, "Добавить к моему поиску")
+    u = await ha.db.get_user(FRIEND)
+    assert u.wish.startswith("старое") and u.wish.endswith("занят по четвергам")
+    assert len(u.profile) <= PROFILE_CHARS
+
+
+def test_main_things_go_first_in_the_description():
+    flt = UserFilter(include=[*P.JOB["sec"].words, "что-то ещё"], exclude=["курьер"], cities=["astana"])
+    text = P.describe(flt, "intern")
+    order = [text.index(x) for x in ("Ищет работу: ", "Где: Астана", "Опыт: ", "Не подходит: курьер", "интересно: что-то ещё")]
+    assert order == sorted(order) and order[0] == 0
+    only_words = P.describe(UserFilter(include=["что-то ещё"], cities=["astana"]))
+    assert only_words == "Ищет работу по словам: что-то ещё. Где: Астана."
+
+
+async def test_ai_always_sees_place_and_what_does_not_fit(ha):
+    """Длинное описание плюс уточнение кнопками: конец с «Не подходит» раньше не помещался."""
+    await friend(ha, words=("soc", "siem", "тестировщик", "helpdesk", *[f"слово{i}" for i in range(25)]))
+    await ha.db.add_words(FRIEND, EXCLUDE, [f"лишнее{i}" for i in range(18)])
+    await ha.db.update_user(FRIEND, wish="Студент. " * 200, tuned=True, cities="astana")
+    await ha.service.refresh_profile(FRIEND)
+    seen = (await ha.db.get_user(FRIEND)).profile[:PROFILE_CHARS]
+    assert seen.startswith("Студент.") and "Уточнение" in seen and "Где: Астана" in seen
+    assert "Не подходит: " in seen and "лишнее9" in seen
 
 
 async def test_voice(ha, fake_ai, monkeypatch):

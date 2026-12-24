@@ -831,6 +831,14 @@ class Database:
         """Сколько вакансий получили все люди с момента since."""
         return (await self._one("SELECT COUNT(*) AS n FROM sent WHERE sent_at >= ?", (since,)))["n"]
 
+    async def work_since(self, since: int) -> tuple[int, int, int]:
+        """Для лога: сколько пришло сообщений, сколько вакансий ушло людям и сколько ещё ждёт отправки."""
+        r = await self._one("SELECT (SELECT COUNT(*) FROM messages WHERE date >= ?) AS got, "
+                            "(SELECT COUNT(*) FROM sent WHERE sent_at >= ?) AS sent, "
+                            "(SELECT COUNT(*) FROM messages WHERE queued > 0 AND tries < ?) AS waiting",
+                            (since, since, len(RESEND_AFTER)))
+        return r["got"], r["sent"], r["waiting"]
+
     async def count_messages(self, chat_id: int, since: int) -> int:
         return (await self._one("SELECT COUNT(*) AS n FROM messages WHERE chat_id = ? AND date >= ?",
                                 (chat_id, since)))["n"]

@@ -282,16 +282,16 @@ def extra_words(include: list[str]) -> list[str]:
 
 
 def describe(flt: UserFilter, level: str = "") -> str:
-    """Описание поиска для AI, собранное из нажатых кнопок."""
+    """Описание поиска для AI, собранное из нажатых кнопок. Сначала главное: если описание не поместится целиком,
+    AI не увидит только конец списка слов, а не город и «Не подходит»."""
     parts = []
     jobs = selected_jobs(flt.include)
+    extra = ", ".join(w.strip('*"') for w in extra_words(flt.include)[:25])
     if jobs:
         parts.append("Ищет работу: " + "; ".join(f"{j.name} ({', '.join(w.strip('*') for w in j.words[:5])})"
                                                  for j in jobs) + ".")
-    extra = extra_words(flt.include)
-    if extra:
-        parts.append(("Также интересно: " if jobs else "Ищет работу по словам: ") +
-                     ", ".join(w.strip('*"') for w in extra[:25]) + ".")
+    elif extra:
+        parts.append(f"Ищет работу по словам: {extra}.")
     cities = list(flt.cities) or split_places(flt.required)[0]
     if cities:
         parts.append(f"Где: {city_names(cities)}.")
@@ -300,6 +300,8 @@ def describe(flt: UserFilter, level: str = "") -> str:
     hidden = [w.strip('*"') for w in flt.exclude if w not in LEVEL_WORDS]
     if hidden:
         parts.append("Не подходит: " + ", ".join(hidden[:20]) + ".")
+    if jobs and extra:
+        parts.append(f"Также интересно: {extra}.")
     return " ".join(parts)
 
 

@@ -14,7 +14,7 @@ from telethon import types
 from telethon.errors import ChatAdminRequiredError, FloodWaitError
 
 from jobbot import db as db_module
-from jobbot.app import morning_tick
+from jobbot.app import log_work, morning_loop, morning_tick
 from jobbot.config import Settings
 from jobbot.db import RESEND_AFTER, Database, feed_chat_id, now
 from jobbot.feeds import FeedError, parse_feed, read_all
@@ -830,3 +830,37 @@ async def test_lost_network_while_sending(db):
     s.put(Outgoing(1, "x"))
     await run_out(s)
     assert len(sent) == 2
+
+
+# ---------- по логу видно, что бот работает ----------
+async def test_log_says_what_was_done(db, outbox, caplog):
+    caplog.set_level("INFO")
+    await person(db)
+    svc = VacancyService(db, Sender(outbox.send, global_interval=0, per_chat_interval=0), ADMIN)
+    await svc.deliver([await svc.ingest(inc(1, "SOC аналитик")), await svc.ingest(inc(2, "Бухгалтер"))])
+    await svc.ingest(inc(3, "SOC инженер"))                                   # ещё не разослали
+    await svc.ingest(inc(4, "SOC давно", date=now() - 7200))
+    await log_work(db)
+    assert "новых сообщений 3, отправлено вакансий 1, ждут отправки 2" in caplog.text
+
+
+async def test_log_line_comes_every_half_hour(db, outbox, monkeypatch):
+    minutes, lines = [], []
+
+    async def tick(*_):
+        minutes.append(1)
+        if len(minutes) > 100:
+            raise asyncio.CancelledError
+
+    async def line(_):
+        lines.append(len(minutes) - 1)
+
+    async def no_sleep(_):
+        pass
+
+    monkeypatch.setattr("jobbot.app.morning_tick", tick)
+    monkeypatch.setattr("jobbot.app.log_work", line)
+    monkeypatch.setattr("jobbot.app.asyncio.sleep", no_sleep)
+    with pytest.raises(asyncio.CancelledError):
+        await morning_loop(db, None, None)
+    assert lines == [5, 35, 65, 95]

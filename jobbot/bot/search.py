@@ -10,7 +10,7 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, Message
 
 from .. import presets as P
-from ..ai import AIUnavailable
+from ..ai import PROFILE_CHARS, AIUnavailable
 from ..db import Database, User
 from ..filters import EXCLUDE, INCLUDE, KINDS, REQUIRED, UserFilter, clean_words
 from ..salary import fmt_kzt, parse_amount
@@ -529,8 +529,9 @@ async def describe_open(call: CallbackQuery, state: FSMContext, service: Vacancy
     await state.set_state(Search.text)
     voice = "или запишите голосовое сообщение" if service.ai_on and service.ai.has_voice() else "одним сообщением"
     await show(call, f"✨ <b>Опишите, какую работу ищете</b>\n\nПросто напишите {voice}: кем, где, какой опыт, от какой "
-                     "зарплаты и что точно не подходит.\n\nНапример:\n<i>«Студент 3 курса, кибербезопасность. Ищу "
-                     "стажировку или junior SOC в Астане или удалённо, от 200к. Продажи не предлагать»</i>",
+                     "зарплаты, когда можете работать и что точно не подходит.\n\nНапример:\n<i>«Студент 3 курса, "
+                     "кибербезопасность. Ищу стажировку или junior SOC в Астане или удалённо, от 200к. По четвергам "
+                     "занят. Продажи не предлагать»</i>",
                kb.markup([[kb.btn("‹ Назад", "s:home")]]))
 
 
@@ -576,12 +577,14 @@ async def propose(message: Message, state: FSMContext, db: Database, me: User, s
     rows = [[kb.btn("✅ Заменить мой поиск" if has else "✅ Всё верно", "d:ok", kb.GREEN)]]
     if has:
         rows.append([kb.btn("➕ Добавить к моему поиску", "d:add")])
+        if draft["wish"]:                       # дописать график или «не предлагать», не трогая слова и город
+            rows.append([kb.btn("💬 Сменить только описание", "d:wish")])
     rows.append([kb.btn("✏️ Описать иначе", "s:text"), kb.btn("🎛 Выбрать кнопками", "w:start")])
     await message.answer("\n".join(lines), reply_markup=kb.markup(rows))
     return True
 
 
-@router.callback_query(F.data.in_({"d:ok", "d:add"}))
+@router.callback_query(F.data.in_({"d:ok", "d:add", "d:wish"}))
 async def draft_apply(call: CallbackQuery, state: FSMContext, db: Database, me: User,
                       service: VacancyService) -> None:
     draft = (await state.get_data()).get("draft")
@@ -590,6 +593,12 @@ async def draft_apply(call: CallbackQuery, state: FSMContext, db: Database, me: 
     await state.clear()
     await call.answer("Сохранил")
     await set_buttons(call, None)
+    if call.data == "d:wish":                   # слова, город, опыт и зарплата остаются как были
+        await db.update_user(me.id, wish=draft["wish"])
+        await service.refresh_profile(me.id)
+        text, markup = await search_view(db, me.id, service)
+        await call.message.answer(text, reply_markup=markup)
+        return
     lists, level = draft["lists"], draft["level"]
     if call.data == "d:ok":
         if level and not service.ai_on:
@@ -606,8 +615,11 @@ async def draft_apply(call: CallbackQuery, state: FSMContext, db: Database, me: 
         cities = list(old.cities)
         if cities and draft["cities"]:                       # «где угодно» новым городом не сужаем
             cities += [c for c in draft["cities"] if c not in cities]
-        wish = f"{me.wish or P.describe(old, me.level)} Также ищет: {draft['wish']}" if draft["wish"] else me.wish
-        await db.update_user(me.id, cities=",".join(cities), wish=wish[:1000], tuned=not draft["wish"], paused=False)
+        wish = me.wish
+        if draft["wish"]:                                    # не помещается вместе — новое важнее старого
+            added = f" Также ищет: {draft['wish']}"
+            wish = (me.wish or P.describe(old, me.level))[:PROFILE_CHARS - len(added)] + added
+        await db.update_user(me.id, cities=",".join(cities), wish=wish, tuned=not draft["wish"], paused=False)
     await setup_done(call.message, db, me.id, service)
 
 

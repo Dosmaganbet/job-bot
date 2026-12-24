@@ -20,8 +20,16 @@ echo [1/3] Скачиваю...
 if not exist data mkdir data
 if exist "%TMPD%" rmdir /s /q "%TMPD%"
 mkdir "%TMPD%"
-"%CURL%" -fsSL -o "%TMPD%\bot.zip" "https://github.com/Dosmaganbet/job-bot/archive/refs/heads/%BRANCH%.zip"
-if errorlevel 1 goto nodownload
+set "TRY=0"
+:download
+set /a TRY+=1
+"%CURL%" -fsSL --connect-timeout 20 --max-time 180 -o "%TMPD%\bot.zip" "https://github.com/Dosmaganbet/job-bot/archive/refs/heads/%BRANCH%.zip"
+if not errorlevel 1 goto downloaded
+if %TRY% GEQ 6 goto nodownload
+echo       GitHub не ответил, пробую ещё раз - %TRY% из 5
+goto download
+
+:downloaded
 "%TAR%" -xf "%TMPD%\bot.zip" -C "%TMPD%"
 if errorlevel 1 goto nodownload
 set "SRC="
@@ -65,7 +73,8 @@ exit /b 1
 
 :nodownload
 echo.
-echo Не получилось скачать. Проверьте интернет и имя ветки. Ничего не изменено.
+echo Не получилось скачать. Проверьте интернет и имя ветки, подождите пару минут и запустите ещё раз.
+echo Ничего не изменено, бот на сервере работает как раньше.
 pause
 exit /b 1
 

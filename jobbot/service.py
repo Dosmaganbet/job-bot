@@ -18,7 +18,7 @@ from datetime import date, datetime, timezone
 from html import escape
 
 from . import presets as P
-from .ai import AIUnavailable, Analysis, ProfileCtx, SmartAI
+from .ai import PROFILE_CHARS, AIUnavailable, Analysis, ProfileCtx, SmartAI
 from .bot.keyboards import BLUE, btn, followup_kb, markup, url_btn, vacancy_kb, weekly_kb
 from .db import Database, StoredMessage, User, is_feed, now
 from .filters import UserFilter, text_line
@@ -337,8 +337,9 @@ class VacancyService:
             text = user.wish
         else:
             text = P.describe(flt, user.level)
-            if user.wish:
-                text = f"{user.wish}\nУточнение (важнее, если отличается): {text}"
+            if user.wish:       # не помещается вместе — укорачиваем рассказ, а не уточнение: оно новее
+                change = f"\nУточнение (важнее, если отличается): {text}"
+                text = user.wish[:max(PROFILE_CHARS - len(change), PROFILE_CHARS // 2)] + change
         if text != user.profile:
             await self.db.set_profile(uid, text)
 

@@ -223,3 +223,39 @@ async def test_spare_model_when_model_list_did_not_load():
                      ("gemini", "chat"): [(429, '{"error": "quota: requests per day"}', {}), chat("привет")]})
     assert await LLM([p], transport=http).complete("s", "u", json_mode=False) == "привет"
     assert p.model == "gemini-3.8-flash"
+
+
+# ---------- описание «кого ищу» доходит до AI целиком, график учитывается ----------
+LONG = ("Студент 3 курса, Астана. " + "Ищу стажировку SOC или техподдержку. " * 20 +
+        "Занят по четвергам с 8 до 20. Не подходит: холодные продажи")
+
+
+async def test_retelling_keeps_the_schedule():
+    http = FakeHTTP({("groq", "models"): [models("openai/gpt-oss-120b")], ("groq", "chat"): [
+        chat(json.dumps({"profile": LONG, "include": ["soc"]})), chat('{"include": ["soc"]}')]})
+    ai = SmartAI(LLM(providers()[:1], transport=http))
+    assert 700 < len(LONG) < 1000
+    assert (await ai.make_filter("я студент"))["profile"] == LONG             # раньше обрывалось на 500 знаках
+    asked = http.calls[-1][2]["messages"][0]["content"]
+    assert "БЕЗ ПОТЕРЬ" in asked and "дни и часы" in asked
+    assert (await ai.make_filter(LONG))["profile"] == LONG                    # AI не пересказал — берём слова человека
+
+
+async def test_schedule_rule_is_in_every_scoring_request():
+    http = FakeHTTP({("groq", "models"): [models("openai/gpt-oss-120b")],
+                     ("groq", "chat"): [chat(ANALYSIS), chat('{"scores": {"1": 3}}')]})
+    ai = SmartAI(LLM(providers()[:1], transport=http))
+    await ai.analyze("SOC-аналитик, 5/2", {100: ProfileCtx("Занят по четвергам")})
+    await ai.score_batch(ProfileCtx("Занят по четвергам"), [(1, "SOC-аналитик, 5/2")])
+    for call in [c for c in http.calls if c[1] == "chat"]:
+        rules = " ".join(call[2]["messages"][0]["content"].split())
+        assert "прямо требует полный день" in rules and "не выше 4" in rules and "не указан" in rules
+
+
+async def test_whole_profile_for_one_and_fair_share_for_many():
+    http = FakeHTTP({("groq", "models"): [models("openai/gpt-oss-120b")], ("groq", "chat"): [chat(ANALYSIS)]})
+    ai = SmartAI(LLM(providers()[:1], transport=http))
+    await ai.analyze("вакансия", {1: ProfileCtx("я" * 1700 + "КОНЕЦ")})
+    assert "КОНЕЦ" in http.calls[-1][2]["messages"][1]["content"]
+    await ai.analyze("вакансия", {i: ProfileCtx("ж" * 3000) for i in range(12)})
+    assert 12 * 1000 < http.calls[-1][2]["messages"][1]["content"].count("ж") <= 14400

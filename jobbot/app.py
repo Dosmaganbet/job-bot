@@ -237,14 +237,27 @@ async def announce_outreach(db: Database, service: VacancyService) -> None:
                           [kb.btn("✉️ Как подключить почту", "n:otk:mail")], [kb.btn("🚀 Отклики", "n:otk:home")]])))
 
 
+REPORT_EVERY = 30      # минут
+
+
+async def log_work(db: Database) -> None:
+    """Строка в лог: по ней сразу видно, что бот не просто запущен, а читает группы и присылает вакансии."""
+    log.info("За %s мин: новых сообщений %s, отправлено вакансий %s, ждут отправки %s",
+             REPORT_EVERY, *await db.work_since(now() - REPORT_EVERY * 60))
+
+
 async def morning_loop(db: Database, service: VacancyService, settings: Settings) -> None:
+    minute = 0
     while True:
         try:
             await morning_tick(db, service, settings)
+            if minute % REPORT_EVERY == 5:          # первый раз — через 5 минут после запуска
+                await log_work(db)
         except asyncio.CancelledError:
             raise
         except Exception:
             log.exception("Ошибка утренней рассылки")
+        minute += 1
         await asyncio.sleep(60)
 
 

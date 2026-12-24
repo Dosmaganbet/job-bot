@@ -112,6 +112,27 @@ async def test_lost_access_notifies_admin_once(db, service, outbox, tmp_path, mo
     assert (await db.get_source(LOST)).last_error
 
 
+async def test_lost_group_is_logged_once(db, service, outbox, tmp_path, monkeypatch, caplog):
+    """Раньше одна закрытая группа писала в лог каждые 5 минут, и важное в нём терялось."""
+    monkeypatch.setattr("jobbot.reader.PAUSE_BETWEEN_GROUPS", 0)
+    reader, client = await make_reader(db, service, tmp_path)
+    await db.add_source(LOST, "Закрытая", None)
+    client.denied.add(LOST)
+
+    def lines():
+        return sum("«Закрытая»: нет доступа" in r.message for r in caplog.records)
+
+    for _ in range(3):
+        await reader.sync_all(backlog=False)
+    assert lines() == 1
+    client.denied.clear()                       # вернули в группу
+    await reader.sync_all(backlog=False)
+    assert not (await db.get_source(LOST)).last_error
+    client.denied.add(LOST)                     # и снова убрали — это уже новость
+    await reader.sync_all(backlog=False)
+    assert lines() == 2
+
+
 async def test_live_messages_only_from_sources(db, service, outbox, tmp_path):
     reader, client = await make_reader(db, service, tmp_path)
     await reader.reload_sources()
