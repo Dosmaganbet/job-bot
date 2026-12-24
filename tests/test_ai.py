@@ -249,7 +249,8 @@ async def test_schedule_rule_is_in_every_scoring_request():
     await ai.score_batch(ProfileCtx("Занят по четвергам"), [(1, "SOC-аналитик, 5/2")])
     for call in [c for c in http.calls if c[1] == "chat"]:
         rules = " ".join(call[2]["messages"][0]["content"].split())
-        assert "прямо требует полный день" in rules and "не выше 4" in rules and "не указан" in rules
+        assert "когда человек может или не может работать" in rules and "явно не совмещается" in rules.lower()
+        assert "не выше 4" in rules and "для стажировки — не выше 6" in rules and "не указан" in rules
 
 
 async def test_whole_profile_for_one_and_fair_share_for_many():
