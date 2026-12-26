@@ -24,7 +24,7 @@ import random
 import secrets
 import time
 import zlib
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, fields, replace
 from html import escape
 
 from .ai import AIUnavailable, Analysis
@@ -34,7 +34,7 @@ from .cv import CV_NAME, FIRST_NAME, LANGS, CvStore
 from .db import APPLICATION_STATUSES, Application, StoredMessage, User
 from .formatting import brief, one_line
 from .mailer import Cancelled, Flight, Letter, Mailer, MailRefused, MailStopped, NotSent, Unclear
-from .messenger import Busy, Messenger, Person, Refused, Restricted
+from .messenger import IS_BOT, IS_CHANNEL, Busy, Messenger, Person, Refused, Restricted
 from .reply import (
     alike,
     job_title,
@@ -62,7 +62,7 @@ PAUSE = (120, 300)                  # случайная пауза между �
 LIMIT_DEFAULT, LIMIT_MAX = 5, 10    # откликов в Telegram в день: пачка, автомат и карточки вместе
 MAIL_DEFAULT, MAIL_MAX = 10, 20     # писем в день, лимит отдельный
 PACK_SCORE = 8                      # с какой оценки брать в пачку
-AUTO_SCORES = (8, 9)                # ... и в автомат: выбирает владелец
+AUTO_SCORES = (7, 8, 9)              # ... и в автомат: выбирает владелец
 DELAYS = {0: "сразу", 5: "через 5 минут", 30: "через 30 минут"}      # автомат: когда отправлять после находки
 SENDABLE = ("telegram", "email")    # куда бот умеет писать сам
 PACK_MAX = 10                       # больше откликов в одном сообщении не показываем
@@ -473,8 +473,10 @@ class Outreach:
                 if self.opt.stop:
                     break
                 if note:
-                    await self.reject(f, "pack", note)
-                    continue
+                    f = self.by_hand(f, note) or await self.reject(f, "pack", note)
+                    if f is None or hand >= HAND_MAX:
+                        continue
+                    direct = False
                 try:
                     a = await self.draft(user, f, "pack")
                 except NoText:
@@ -503,6 +505,14 @@ class Outreach:
             log.info("Контакт пока не проверен (%s), проверю перед отправкой", type(e).__name__)
         return ""
 
+    @staticmethod
+    def by_hand(f: Found, note: str) -> Found | None:
+        """Отклик принимает бот или канал: сам я туда не пишу, но вакансия хорошая — отдаю владельцу с готовым текстом."""
+        if note not in (IS_BOT, IS_CHANNEL):
+            return None
+        why = "отклики принимает бот: откройте его и ответьте на вопросы" if note == IS_BOT else "указан канал, а не человек"
+        return replace(f, kind="link", contact=f"https://t.me/{f.contact}", manual=why)
+
     async def pack_tick(self) -> None:
         """Раз в день в выбранный час: «Нашёл N вакансий, отклики готовы». Подходящих нет — молчим."""
         hour, day = self.service.local_hour(), self.service.local_day()
@@ -527,6 +537,83 @@ class Outreach:
             self.tell(*await self.pack_view())
         if hand:
             self.tell(*await self.hand_view())
+        if self.auto_on() and not await self.used_today() and not await self.used_today("email"):
+            text, why = await self.why()
+            log.info("За день не ушло ни одного отклика: %s", why)
+            self.tell(f"🤖 <b>Сегодня никому не написал</b>\n\n{text}", [[btn("🤖 Автомат", "n:otk:auto"), btn("🚀 Отклики", HOME)]])
+
+    # ---------- почему нет откликов ----------
+    async def why(self) -> tuple[str, str]:
+        """(подробно для владельца, причина одной строкой). Считает по тем же правилам, по которым выбирает автомат. AI не нужен."""
+        o, user, msgs = self.opt, await self.user(), await self.recent()
+        applied = await self.db.applied_messages(self.owner)
+        decided = {m.text_hash for m in applied} | await self.db.decided_vacancies(self.owner, o.test)
+        busy = await self.busy_contacts()
+        n = dict.fromkeys(("unrated", "10", "8", "7", "low", "sieved", "done", "self", "hand", "none", "busy"), 0)
+        for m in msgs:
+            info = await self.service.cached_info(m, user)
+            score = info.scores.get(self.owner, (None, ""))[0] if info else None
+            if score is None:
+                n["unrated"] += 1
+                continue
+            n["10" if score >= 9 else str(score) if score >= 7 else "low"] += 1
+            if score < o.auto_score:
+                continue
+            to = self.contact_of(m, info)
+            if m.text_hash in decided:
+                n["done"] += 1
+            elif info.scam or not self.service.passes_ai(user, info) or not self.service.passes_salary(user, info, m.text):
+                n["sieved"] += 1
+            elif to is None:
+                n["none"] += 1
+            elif not self.direct(to):
+                n["hand"] += 1
+            elif to.contact in busy:
+                n["busy"] += 1
+            else:
+                n["self"] += 1
+        good = sum(n[k] for k in ("done", "sieved", "none", "hand", "busy", "self"))
+        lines = [f"За {MAX_AGE_DAYS} дня по вашим словам и городу: <b>{len(msgs)}</b>",
+                 f"🎯 Оценка 9-10: {n['10']} · 8: {n['8']} · 7: {n['7']} · ниже: {n['low']}"]
+        lines += [f"🤔 AI ещё не оценил: {n['unrated']}"] if n["unrated"] else []
+        if good:
+            names = {"self": "напишу сам", "hand": "только сайт, телефон или особые условия", "none": "контакта в тексте нет",
+                     "busy": "этому человеку уже писали", "sieved": "отсеяны: зарплата, скам или точность",
+                     "done": "уже разобраны (отправлены, готовы или убраны)"}
+            lines += ["", f"Из них с оценкой от {o.auto_score}: <b>{good}</b>"]
+            lines += [f"• {name}: {n[k]}" for k, name in names.items() if n[k]]
+        why = self._reason(user, n, len(msgs), good)
+        return "\n".join([*lines, "", f"👉 {escape(why)}"]), why
+
+    def _reason(self, user: User | None, n: dict[str, int], total: int, good: int) -> str:
+        o = self.opt
+        start, end = self.window
+        if o.stop:
+            return f"Отклики остановлены: {o.stop}."
+        if user is None or user.paused:
+            return "Поиск на паузе. Снимите её в «Меню»."
+        if gaps := self.missing(user):
+            return f"{gaps[0][0]}."
+        if o.test:
+            return "Включён тест: отклики приходят вам, а не работодателям."
+        if not o.auto:
+            return "Автомат выключен: отправляю только то, что вы нажмёте сами."
+        if not self.messenger.ready and not self.mail_on:
+            return "Нет связи ни с Telegram, ни с почтой."
+        if not total:
+            return "По вашим словам и городу ничего не вышло. Добавьте слова в «Мой поиск»."
+        if n["self"]:
+            return f"Есть кому написать: {n['self']}. " + (
+                "Сейчас рабочие часы, отклик уйдёт сам." if self.work_time(o.delay) else
+                f"Отправляю с {start}:00 до {end}:00, поэтому они ждут начала рабочих часов.")
+        if not good:
+            more = [(s, sum(n[k] for k in ("8", "7") if int(k) >= s)) for s in AUTO_SCORES[::-1] if s < o.auto_score]
+            best = next(((s, k) for s, k in more if k), None)
+            return f"Нет вакансий с оценкой от {o.auto_score}." + (
+                f" Если снизить до {best[0]}, добавится {best[1]}." if best else " Чаще всего это значит, что подходящего просто не было.")
+        if n["done"] == good:
+            return "Все подходящие уже разобраны, жду новые."
+        return "У подходящих вакансий нет почты или @имени человека. Тексты для них в «Откликнуться самому»."
 
     # ---------- решения владельца ----------
     async def approve(self, a: Application) -> str:
@@ -620,8 +707,10 @@ class Outreach:
                     continue
                 note = await self.person_problem(f.contact)
                 if note:
-                    await self.reject(f, "auto", note)
-                    continue
+                    f = self.by_hand(f, note) or await self.reject(f, "auto", note)
+                    if f is None:
+                        continue
+                    direct = False
             if not self.auto_on() or not direct and not self._may_show():
                 continue
             try:

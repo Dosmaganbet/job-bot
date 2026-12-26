@@ -473,6 +473,10 @@ async def test_only_living_people(w, kind, why):
     m = await w.vacancy(name, person=False)
     await w.o.build_pack()
     assert not await w.o.drafts()                                            # в пачку не попал
+    if kind in ("bot", "channel"):                                           # человек откликнется сам, текст готов
+        [a] = await w.o.hand()
+        assert a.kind == "link" and why in a.manual and not w.account.sent
+        return
     [a] = await w.db.applications(ADMIN, "error")
     assert why in a.note
     b = await w.db.add_application(m, ADMIN, kind="telegram", contact=name, text="Здравствуйте!", status="approved", test=0)
@@ -1199,3 +1203,89 @@ async def test_wrong_send_again_is_not_delivered_twice(w):
     await w.h.press(ADMIN, f"otk:again:{a.id}")
     await w.ticks(3)
     assert len(w.account.sent) == 1 and (await w.db.get_application(a.id)).status == "sent"
+
+
+# ---------- контакт — бот, и почему откликов нет ----------
+async def automat(w, score=9):
+    await real(w)
+    await w.o.set(auto=True, delay=0, auto_score=score)
+
+
+async def test_auto_gives_bot_contact_to_the_owner(w):
+    """Раньше такая вакансия молча пропадала."""
+    w.account.person("iqbtechbot", bot=True)
+    await automat(w)
+    await w.vacancy("iqbtechbot")
+    await w.ticks(3)
+    said = await w.told()
+    assert "откликнуться нужно вам" in said and "https://t.me/iqbtechbot" in said and "принимает бот" in said
+    assert said.count("откликнуться нужно вам") == 1 and not w.account.sent
+    [a] = await w.o.hand()
+    assert a.kind == "link" and a.text
+    assert not await w.o.drafts() and not await w.o.queue()
+
+
+async def test_pack_gives_bot_contact_to_the_owner(w):
+    w.account.person("iqbtechbot", bot=True)
+    await w.vacancy("iqbtechbot")
+    assert await w.o.build_pack() == (0, 1, True)
+    assert [a.contact for a in await w.o.hand()] == ["https://t.me/iqbtechbot"]
+
+
+async def test_card_with_bot_contact_shows_ready_text(w):
+    w.account.person("iqbtechbot", bot=True)
+    m = await w.vacancy("iqbtechbot")
+    await w.h.press(ADMIN, f"otk:new:{GROUP}:{m.message_id}")
+    assert "Знаю Linux" in w.h.screen(ADMIN) and "Сам написать не могу" not in w.h.screen(ADMIN)
+    assert not any("Отправить" in x for x in w.h.labels(ADMIN)) and not w.account.sent
+
+
+async def test_silent_day_is_explained(w):
+    await automat(w)
+    await w.vacancy("hr_one", score=8)
+    await w.o.set(hour=21)
+    await w.o.drop_stale()
+    await w.vacancy("hr_two", score=7)
+    text, why = await w.o.why()
+    assert "8: 1 · 7: 1" in text and "Если снизить до 8, добавится 1" in why
+    a = (await w.o.build_pack())[0]
+    assert a == 1
+    w.clock.at(21, 1)
+    await w.ticks(3)
+    assert (await w.told()).count("Сегодня никому не написал") == 1
+
+
+async def test_no_report_when_something_was_sent(w):
+    await automat(w)
+    await w.vacancy("hr_one")
+    await w.ticks(3)
+    assert len(w.account.sent) == 1
+    w.clock.at(21, 1)
+    await w.ticks(2)
+    assert "никому не написал" not in await w.told()
+
+
+async def test_why_names_each_reason(w):
+    async def why():
+        return (await w.o.why())[1]
+
+    assert "Включён тест" in await why()
+    await real(w)
+    assert "Автомат выключен" in await why()
+    await w.o.set(auto=True)
+    assert "ничего не вышло" in await why()
+    await w.vacancy("hr_one")
+    assert "Есть кому написать: 1" in await why()
+    w.clock.at(20)
+    assert "ждут начала рабочих часов" in await why()
+    await w.h.press(ADMIN, "otk:why")
+    assert "напишу сам: 1" in w.h.screen(ADMIN)
+    await w.o.stop()
+    assert "остановлены" in await why()
+
+
+async def test_auto_can_take_seven(w):
+    await automat(w, score=7)
+    await w.vacancy("hr_seven", score=7)
+    await w.ticks(2)
+    assert len(w.account.sent) == 1

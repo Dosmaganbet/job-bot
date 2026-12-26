@@ -118,6 +118,7 @@ async def home_view(o: Outreach) -> tuple[str, object]:
               kb.btn(f"🤖 Автомат: {DELAY_SHORT[opt.delay] if opt.auto else 'выкл'}", "otk:auto", kb.GREEN if opt.auto else None)],
              [kb.btn(f"🕕 Часы: {start}–{end}", "otk:hour"),
               kb.btn(f"🔢 Лимиты: {opt.limit} и {opt.mail_limit}" if o.mailer.ready else f"🔢 Лимит: {opt.limit}", "otk:lim")],
+             [kb.btn("❓ Почему нет откликов", "otk:why")],
              [mail],
              [kb.btn("📎 Моё резюме", "cv:home")] if o.cv.any() else [],      # нет файла — кнопка «Загрузить» уже сверху
              [o.stop_button()],
@@ -132,6 +133,14 @@ async def home_open(call: CallbackQuery, state: FSMContext, outreach: Outreach) 
 
 
 # ---------- остановить и включить ----------
+@router.callback_query(OWNER, F.data == "otk:why")
+async def why_open(call: CallbackQuery, outreach: Outreach) -> None:
+    text, _ = await outreach.why()
+    await show(call, f"❓ <b>Почему нет откликов</b>\n\n{text}",
+               kb.markup([[kb.btn("🤖 Изменить оценку", "otk:auto")], [kb.btn("📇 Откликнуться самому", "otk:hand")],
+                          [outreach.stop_button()], [BACK]]))
+
+
 @router.callback_query(OWNER, F.data == "otk:stop")
 async def stop_all(call: CallbackQuery, state: FSMContext, outreach: Outreach) -> None:
     n = await outreach.stop()                       # сначала останавливаем, потом рисуем
@@ -689,12 +698,17 @@ async def card_apply(call: CallbackQuery, db: Database, me: User, service: Vacan
         return await call.answer(f"На сегодня хватит: {AI_PER_DAY} запросов к AI в день.", show_alert=True)
     await call.answer("✍️ Пишу отклик…")
     if to.kind == "telegram" and (bad := await outreach.person_problem(to.contact)):
-        await call.message.answer(f"😕 Сам написать не могу: @{escape(to.contact)} — {escape(bad)}.")
-        return
+        if outreach.by_hand(Found(m, to.kind, to.contact, None, ""), bad) is None:
+            await call.message.answer(f"😕 Сам написать не могу: @{escape(to.contact)} — {escape(bad)}.")
+            return
+    else:
+        bad = ""
     if outreach.opt.stop:                           # остановили или Telegram ограничил аккаунт
         return
     score = info.scores.get(me.id, (None, ""))[0]
-    a = await ask_ai(call, outreach.draft(me, Found(m, to.kind, to.contact, score, await service.title_of(m), to.manual), "card"))
+    found = Found(m, to.kind, to.contact, score, await service.title_of(m), to.manual)
+    found = outreach.by_hand(found, bad) or found   # контакт — бот: текст готовлю, отправит владелец
+    a = await ask_ai(call, outreach.draft(me, found, "card"))
     if a:                                           # None — нажали кнопку дважды, отклик уже показан
         text, markup = await one_view(outreach, a)
         await call.message.answer(text, reply_markup=markup)

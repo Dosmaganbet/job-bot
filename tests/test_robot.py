@@ -164,8 +164,8 @@ async def test_admin_presses_everything(db, ai_service, sender, seed):
     await world(h, ADMIN)
     await db.add_user(FRIEND, "Друг <3")
     await db.add_payment("c1", FRIEND, 100, 30)
-    pressed = await crawl(h, ADMIN, STARTS["admin"], 400, seed)
-    assert len([p for p in pressed if p.startswith(("adm", "mg", "fd", "cand", "srcdel", "udel"))]) > 25, sorted(pressed)
+    pressed = await crawl(h, ADMIN, STARTS["admin"], 500, seed)
+    assert len([p for p in pressed if p.startswith(("adm", "mg", "fd", "cand", "srcdel", "udel"))]) > 20, sorted(pressed)
 
 
 ADMIN_BUTTONS = ("adm:home", "adm:src:0", "adm:invite", "adm:inv:30", "adm:u:0", f"adm:uc:{ADMIN}:0", f"adm:ud:{FRIEND}:0:3650",

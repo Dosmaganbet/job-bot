@@ -268,7 +268,7 @@ async def test_score_setting(g, score):
         await arrives(g, f"SOC-аналитик номер {'абв'[i] * 5}\nАстана. Пишите на hr{i}@x.kz", s)
     await g.ticks(4, step=30)
     assert sorted(to_whom(g)) == [f"hr{i}@x.kz" for i, s in enumerate((7, 8, 9)) if s >= score]
-    for bad in ("1", "7", "10"):
+    for bad in ("1", "6", "10"):
         await g.h.press(ADMIN, f"otk:score:{bad}")
     assert g.o.opt.auto_score == score
 

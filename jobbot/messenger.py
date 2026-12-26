@@ -78,6 +78,7 @@ _PERSON = {
     ChatWriteForbiddenError: "этому аккаунту нельзя писать",
 }
 NO_SUCH_NAME = "такого @имени в Telegram нет"
+IS_CHANNEL, IS_BOT = "это канал или группа, а не человек", "это бот, а не человек"
 PREMIUM_ONLY = "принимает сообщения только от пользователей Telegram Premium"
 
 
@@ -136,11 +137,11 @@ class Messenger:
         except Exception as e:
             raise (explain(e) or e) from None
         if not isinstance(who, types.User):
-            raise Refused("это канал или группа, а не человек")
+            raise Refused(IS_CHANNEL)
         if who.is_self or (self.me and who.id == self.me.id):
             raise Refused("это ваш собственный аккаунт")
         if who.bot:
-            raise Refused("это бот, а не человек")
+            raise Refused(IS_BOT)
         if who.deleted:
             raise Refused("аккаунт удалён")
         if who.scam or who.fake:
