@@ -39,7 +39,7 @@ GEMINI_MODELS = ["gemini-3.8-flash-lite", "gemini-3.8-flash", "gemini-3.6-flash-
                  "gemini-flash-lite-latest", "gemini-flash-latest"]
 BAD_MODEL_WORDS = ("image", "tts", "audio", "live", "embed", "vision", "guard", "whisper", "veo", "imagen",
                    "native", "computer", "robotics", "aqa")
-TIMEOUT = 25
+TIMEOUT = 45           # картинки Gemini читает долго: за 25 секунд часто не успевал
 MAX_VACANCY_CHARS = 3500
 # Пауза между запросами к одному сервису, секунд: бесплатные лимиты считают запросы в минуту
 MIN_INTERVAL = {"groq": 2.1, "gemini": 4.1}
@@ -381,7 +381,35 @@ def parse_json(text: str) -> dict:
     start, end = text.find("{"), text.rfind("}")
     if start == -1 or end <= start:
         raise ValueError("в ответе нет JSON")
-    return json.loads(text[start:end + 1])
+    text = text[start:end + 1]
+    try:
+        d = json.loads(text)
+    except json.JSONDecodeError as e:
+        if not e.msg.startswith("Extra data"):
+            raise
+        d = _with_tail(text)
+    if not isinstance(d, dict):
+        raise ValueError("в ответе не объект")
+    return d
+
+
+def _with_tail(text: str) -> dict:
+    """Модель закрыла скобку раньше времени: {…}, "scores": {…}} или написала два объекта подряд. Собираем всё вместе."""
+    decoder = json.JSONDecoder()
+    d, at = decoder.raw_decode(text)
+    for _ in range(5):
+        rest = text[at:].lstrip(" \r\n\t,}")
+        if rest.startswith('"'):
+            rest = "{" + rest
+        if not rest.startswith("{"):
+            break
+        try:
+            more, at = decoder.raw_decode(rest)
+        except ValueError:
+            break                                   # хвост не разобрать, но начало ответа целое
+        text = rest
+        d = {**more, **d}                           # первое значение поля главнее
+    return d
 
 
 def _s(v: Any, limit: int = 200) -> str:
@@ -620,7 +648,8 @@ class SmartAI:
             raw = await self.llm.complete(system, "\n".join(parts), max_tokens=1700 + 80 * len(profiles))
             try:
                 d = parse_json(raw)
-                break
+                if attempt or not profiles or _scores(d.get("scores")):
+                    break                       # оценок нет — без них вакансия никому не подойдёт, спросим ещё раз
             except ValueError as e:
                 log.warning("AI ответил не JSON (попытка %s): %s", attempt + 1, e)
         if d is None:

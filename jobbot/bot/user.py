@@ -53,7 +53,7 @@ INTRO = ("👋 <b>Нахожу работу за вас</b>\n\nКруглосу�
 
 async def greet_new(message: Message, state: FSMContext, service: VacancyService) -> None:
     await answer_picture(message, NEWYEAR if service.theme_for(None).ny else WELCOME,
-                         INTRO + "\n\n✅ Доступ открыт. Осталось сказать, что вы ищете, — это четыре нажатия 👇")
+                         INTRO + "\n\n✅ Доступ открыт. Осталось сказать, что вы ищете, — это три коротких вопроса 👇")
     await begin_setup(message, state, service)
 
 
@@ -277,15 +277,26 @@ def settings_view(me: User, settings: Settings, service: VacancyService) -> tupl
     theme = service.theme_for(me)
     text = (f"{theme.garland}⚙️ <b>Настройки</b>\n\n"
             f"🔔 <b>Присылать</b> — {kb.DELIVERY.get(me.delivery, kb.DELIVERY['now'])[1]}\n"
-            "🌙 <b>Не беспокоить</b> — ночные вакансии придут утром одним списком\n"
-            f"🏆 <b>Утренний топ-5</b> — лучшее за сутки в {settings.digest_hour:02d}:00"
-            f"{' (нужен AI)' if not service.ai_on else ' (входит в подборку)' if me.delivery != 'now' else ''}\n"
-            f"📊 <b>Итоги недели</b> — по воскресеньям в {settings.weekly_hour:02d}:00\n"
-            "⏰ <b>Спрашивать об ответе</b> — через 6 дней после отклика")
+            "🌙 <b>Не беспокоить</b> — ночные вакансии придут утром одним списком\n\n"
+            "Всё уже настроено, менять не обязательно.")
     owner = me.id == settings.admin_id
     if owner:
         text += "\n🚀 <b>Отклики</b> — пишу работодателям от вашего имени и прикладываю резюме"
     return text, kb.settings_kb(me, service.quiet_hours(me), theme, owner)
+
+
+def reports_view(me: User, settings: Settings, service: VacancyService) -> tuple[str, object]:
+    text = ("📊 <b>Отчёты и оформление</b>\n\n"
+            f"🏆 <b>Утренний топ-5</b> — лучшее за сутки в {settings.digest_hour:02d}:00"
+            f"{' (нужен AI)' if not service.ai_on else ' (входит в подборку)' if me.delivery != 'now' else ''}\n"
+            f"📊 <b>Итоги недели</b> — по воскресеньям в {settings.weekly_hour:02d}:00\n"
+            "⏰ <b>Спрашивать об ответе</b> — через 6 дней после отклика")
+    return text, kb.reports_kb(me, service.theme_for(me))
+
+
+@router.callback_query(F.data == "nt:more")
+async def reports_open(call: CallbackQuery, me: User, settings: Settings, service: VacancyService) -> None:
+    await show(call, *reports_view(me, settings, service))
 
 
 @router.message(F.text.in_({kb.OLD_NOTIFY, kb.OLD_NOTIFY2}))
@@ -308,7 +319,7 @@ async def settings_toggle(call: CallbackQuery, db: Database, me: User, settings:
     value = not getattr(me, flag)
     await db.set_flag(me.id, flag, value)
     setattr(me, flag, value)
-    await show(call, *settings_view(me, settings, service), "Включил" if value else "Выключил")
+    await show(call, *reports_view(me, settings, service), "Включил" if value else "Выключил")
 
 
 @router.callback_query(F.data == "nt:when")
@@ -366,7 +377,7 @@ async def set_theme(call: CallbackQuery, db: Database, me: User, service: Vacanc
 async def theme_toggle(call: CallbackQuery, db: Database, me: User, settings: Settings,
                        service: VacancyService) -> None:
     await set_theme(call, db, me, service, not service.theme_for(me).ny)
-    text, markup = settings_view(me, settings, service)
+    text, markup = reports_view(me, settings, service)
     await call.message.answer(text, reply_markup=markup)
 
 

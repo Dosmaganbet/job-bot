@@ -67,8 +67,7 @@ async def test_invite_wizard_and_first_vacancies(h):
     await h.tap(FRIEND, "Астана")
     await h.tap(FRIEND, "Удалённо")
     await h.tap(FRIEND, "Дальше")
-    await h.tap(FRIEND, "Учусь, опыта нет")
-    out = await h.tap(FRIEND, "Не важно")
+    out = await h.tap(FRIEND, "Учусь, опыта нет")                  # третий вопрос — последний
     assert "Готово, поиск включён" in out[0] and "<b>2 вакансии</b>" in out[1]      # Алматы и бухгалтер не подошли
 
     me = await h.db.get_user(FRIEND)
@@ -95,11 +94,16 @@ async def test_wizard_back_other_jobs_and_own_salary(h):
     assert "Кем хотите работать?" in h.screen(FRIEND)
     await h.tap(FRIEND, "Дальше")
     await h.tap(FRIEND, "Дальше")
-    await h.tap(FRIEND, "Не важно")
+    assert any("поиск включён" in t for t in await h.tap(FRIEND, "Не важно"))
+    await h.press(FRIEND, "s:pay")
     await h.tap(FRIEND, "Своя сумма")
     assert "Не понял сумму" in (await h.say(FRIEND, "много"))[0]
-    out = await h.say(FRIEND, "250к")
-    assert any("поиск включён" in t and "250 000" in t for t in out)
+    assert "250 000" in (await h.say(FRIEND, "250к"))[0]
+    await h.press(FRIEND, "w:start")                              # настроил заново — сумма не потерялась
+    await h.press(FRIEND, "w:l:intern")
+    assert "хотя бы одну профессию" in h.toast                    # без профессии не закончить
+    await h.press(FRIEND, "w:j:sec:0")
+    await h.press(FRIEND, "w:l:intern")
     assert (await h.db.get_user(FRIEND)).min_salary == 250_000
 
 
@@ -244,6 +248,7 @@ async def test_search_screens(h):
     await fill(h, ["SOC аналитик. Продажи SIEM", "SOC инженер"])
     out = await h.say(FRIEND, kb.BTN_SEARCH)
     assert "Мой поиск" in out[0] and "<code>soc</code>" in out[0] and "<b>2 вакансии</b>" in out[0]
+    await h.tap(FRIEND, "Точнее")
     await h.tap(FRIEND, "Не показывать")
     await h.tap(FRIEND, "Продажи")
     assert "<b>1 вакансия</b>" in h.screen(FRIEND)
@@ -455,9 +460,12 @@ async def test_settings(h):
     await friend(h)
     out = await h.say(FRIEND, "/settings")
     assert "Настройки" in out[0]
+    assert len(h.labels(FRIEND)) <= 4                              # на первом экране только главное
+    await h.tap(FRIEND, "Отчёты")
     await h.tap(FRIEND, "Утренний топ-5")
     await h.tap(FRIEND, "Итоги недели")
     await h.tap(FRIEND, "Спрашивать об ответе")
+    await h.tap(FRIEND, "‹ Настройки")
     await h.tap(FRIEND, "Присылать")
     await h.tap(FRIEND, "Раз в день")
     await h.tap(FRIEND, "Не беспокоить")
@@ -673,10 +681,9 @@ async def test_wizard_and_draft_survive_navigation(ha):
     await ha.press(FRIEND, "w:start")
     await ha.press(FRIEND, "w:j:sec:0")
     await ha.press(FRIEND, "w:go:where")
+    await ha.press(FRIEND, "go:help")
     await ha.press(FRIEND, "w:l:intern")
-    await ha.press(FRIEND, "w:m:own")
-    await ha.say(FRIEND, "250к")
-    assert (await ha.db.get_user(FRIEND)).min_salary == 250_000
+    assert (await ha.db.get_user(FRIEND)).level == "intern"
 
 
 async def test_long_draft_does_not_break_the_button(ha, monkeypatch):

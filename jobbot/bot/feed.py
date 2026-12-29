@@ -63,7 +63,7 @@ async def empty_view(service: VacancyService, me: User, mode: str) -> tuple[str,
                 kb.markup([[kb.btn("👀 Смотреть вакансии", "b:l:auto:0", kb.BLUE)], [kb.HOME]]))
     flt = await service.db.get_filter(me.id)
     if flt.is_empty():
-        return ("🔎 <b>Вакансии</b>\n\nСкажите, кем хотите работать, — и здесь появятся вакансии. Это четыре нажатия.",
+        return ("🔎 <b>Вакансии</b>\n\nСкажите, кем хотите работать, — и здесь появятся вакансии. Это три коротких вопроса.",
                 kb.markup([[kb.btn("🚀 Настроить поиск", "w:start", kb.BLUE)], [kb.HOME]]))
     n = len(await service.matching(flt))
     rows = [[kb.btn("🎯 Изменить поиск", "s:home", kb.BLUE)],

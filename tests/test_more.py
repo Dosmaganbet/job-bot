@@ -114,7 +114,7 @@ async def test_min_salary_filter(ha, service, outbox):
 async def test_settings_menu_and_salary_input(ha):
     await friend(ha.db)
     out = await ha.say(FRIEND, kb.OLD_NOTIFY)                     # старая кнопка тоже работает
-    assert "Настройки" in out[0] and "Итоги недели" in out[0]
+    assert "Настройки" in out[0]
     await ha.press(FRIEND, "nt:weekly")
     await ha.press(FRIEND, "nt:remind")
     await ha.press(FRIEND, "s:pay")

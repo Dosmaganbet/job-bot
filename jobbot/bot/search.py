@@ -1,4 +1,4 @@
-"""«🎯 Мой поиск»: первая настройка в четыре нажатия, правка кнопками, обычным текстом или голосом."""
+"""«🎯 Мой поиск»: первая настройка из трёх вопросов, правка кнопками, обычным текстом или голосом."""
 from __future__ import annotations
 
 from html import escape
@@ -34,7 +34,7 @@ class Search(StatesGroup):
 
 
 # ---------- первая настройка ----------
-STEPS = ("jobs", "where", "level", "pay")
+STEPS = ("jobs", "where", "level")      # зарплату спрашивать сразу незачем: она есть в «Мой поиск»
 
 
 def example(service: VacancyService) -> str:
@@ -58,13 +58,9 @@ def wizard_view(step: str, data: dict, service: VacancyService, page: int = 0) -
                 "Вакансии, где город не указан, тоже покажу.")
         rows = kb.cities_rows(data.get("cities", []), bool(page), "w")
         rows.append(back + [kb.btn("Дальше ›", "w:go:level", kb.BLUE)])
-    elif step == "level":
+    else:
         text = f"{dots}\n<b>Какой у вас опыт?</b>\n\nЧтобы не присылать то, куда пока не возьмут, или слишком простое."
         rows = kb.levels_rows(data.get("level", ""), "w") + [back]
-    else:
-        text = (f"{dots}\n<b>Какая зарплата интересна?</b>\n\nВакансии с суммой ниже не пришлю. "
-                "Где зарплата не указана — пришлю.")
-        rows = kb.salary_rows(None, "w") + [back]
     return text, kb.markup(rows)
 
 
@@ -106,15 +102,11 @@ async def wizard(call: CallbackQuery, state: FSMContext, db: Database, me: User,
     elif act == "cp":
         step, page = "where", int(args[0])
     elif act == "l":
-        data["level"], step = args[0] if args[0] in P.LEVEL else "", "pay"
-    elif act == "m":
-        if args[0] == "own":
-            await state.set_state(Search.salary)
-            await call.answer()
-            return await ask_salary(call.message, me)
+        if not data["jobs"]:
+            return await call.answer("Отметьте хотя бы одну профессию или напишите, что ищете", show_alert=True)
         await call.answer()
-        await finish_wizard(call.message, state, db, me, service, int(args[0]))
-        return
+        await state.update_data(level=args[0] if args[0] in P.LEVEL else "")
+        return await finish_wizard(call.message, state, db, me, service)
     elif act == "go" and args[0] in STEPS:
         step = args[0]
         if step != "jobs" and not data["jobs"]:
@@ -124,14 +116,13 @@ async def wizard(call: CallbackQuery, state: FSMContext, db: Database, me: User,
     await show(call, text, markup, toast)
 
 
-async def finish_wizard(message: Message, state: FSMContext, db: Database, me: User, service: VacancyService,
-                        salary: int) -> None:
+async def finish_wizard(message: Message, state: FSMContext, db: Database, me: User, service: VacancyService) -> None:
     data = await state.get_data()
     await state.clear()
     level = data.get("level", "")
     await db.replace_words(me.id, {INCLUDE: P.words_for(data["jobs"]),
                                    EXCLUDE: list(P.LEVEL[level].exclude) if level else [], REQUIRED: []})
-    await db.update_user(me.id, cities=",".join(data["cities"]), level=level, min_salary=salary, wish="", tuned=True,
+    await db.update_user(me.id, cities=",".join(data["cities"]), level=level, wish="", tuned=True,
                          min_score=0 if me.min_score == AI_OFF else me.min_score, paused=False)
     await setup_done(message, db, me.id, service)
 
@@ -195,7 +186,7 @@ async def search_view(db: Database, uid: int, service: VacancyService) -> tuple[
     me = await db.get_user(uid)
     flt = await db.get_filter(uid)
     if flt.is_empty():
-        return ("🎯 <b>Мой поиск</b>\n\nПока не настроен. Это четыре нажатия — или одно сообщение.\n\n" +
+        return ("🎯 <b>Мой поиск</b>\n\nПока не настроен. Это три коротких вопроса — или одно сообщение.\n\n" +
                 example(service), kb.markup([[kb.btn("🚀 Настроить", "w:start", kb.BLUE)], [kb.HOME]]))
     lines = ["🎯 <b>Мой поиск</b>", ""]
     if me.wish:
@@ -209,7 +200,7 @@ async def search_view(db: Database, uid: int, service: VacancyService) -> tuple[
               (", AI выбирает из них лучшие" if me.profile and n else "")]
     if not n:
         lines.append("Маловато. Добавьте профессию или город — число сразу изменится.")
-    return "\n".join(lines), kb.search_kb(service.ai_on, len(flt.include) + len(flt.exclude) + len(flt.required))
+    return "\n".join(lines), kb.search_kb(service.ai_on)
 
 
 @router.message(Command("search"))
@@ -363,13 +354,22 @@ async def pay_text(message: Message, state: FSMContext, db: Database, me: User, 
     if amount is None:
         return await message.answer("Не понял сумму 🙂 Напишите числом, например <code>300000</code> или "
                                     "<code>300к</code>. <code>0</code> — не важно.")
-    if (await state.get_data()).get("wizard"):
-        return await finish_wizard(message, state, db, me, service, amount)
     await state.clear()
     await db.set_min_salary(me.id, amount)
     service.forget_feed(me.id)
     text, markup = await search_view(db, me.id, service)
     await message.answer(text, reply_markup=markup)
+
+
+# --- точнее ---
+@router.callback_query(F.data == "s:more")
+async def more_open(call: CallbackQuery, db: Database, me: User, service: VacancyService) -> None:
+    flt = await db.get_filter(me.id)
+    precise = "🎚 <b>Точность</b> — присылать больше вакансий или только самые подходящие\n" if service.ai_on else ""
+    await show(call, "🔧 <b>Настроить точнее</b>\n\nОбычно это не нужно.\n\n"
+                     "🚫 <b>Не показывать</b> — курьеры, продажи, вахта и ваши слова\n" + precise +
+                     "🔤 <b>Все слова</b> — по каким словам ищу",
+               kb.more_kb(service.ai_on, len(flt.include) + len(flt.exclude) + len(flt.required)))
 
 
 # --- не показывать ---

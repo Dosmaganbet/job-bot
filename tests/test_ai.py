@@ -260,3 +260,23 @@ async def test_whole_profile_for_one_and_fair_share_for_many():
     assert "КОНЕЦ" in http.calls[-1][2]["messages"][1]["content"]
     await ai.analyze("вакансия", {i: ProfileCtx("ж" * 3000) for i in range(12)})
     assert 12 * 1000 < http.calls[-1][2]["messages"][1]["content"].count("ж") <= 14400
+
+
+# ---------- лишний хвост после ответа (так падал разбор на сервере 28 декабря) ----------
+@pytest.mark.parametrize("raw", [
+    '{"title": "SOC", "scores": {"7": {"score": 9, "why": "да"}}}}',
+    '{"title": "SOC"}, "scores": {"7": {"score": 9, "why": "да"}}}',
+    '{"title": "SOC"}\n{"scores": {"7": {"score": 9, "why": "да"}}}',
+    '{"title": "SOC", "scores": {"7": {"score": 9, "why": "да"}}} пояснение {не json}'])
+async def test_tail_after_json_is_not_fatal(raw):
+    http = FakeHTTP({("groq", "models"): [models("openai/gpt-oss-120b")], ("groq", "chat"): [chat(raw)]})
+    a = await SmartAI(LLM(providers()[:1], transport=http)).analyze("SOC", {7: ProfileCtx("SOC")})
+    assert a.title == "SOC" and a.scores == {7: (9, "да")}
+    assert len([c for c in http.calls if c[1] == "chat"]) == 1
+
+
+async def test_answer_without_scores_is_asked_again():
+    http = FakeHTTP({("groq", "models"): [models("openai/gpt-oss-120b")], ("groq", "chat"): [
+        chat('{"title": "SOC"}'), chat('{"title": "SOC", "scores": {"7": {"score": 8, "why": ""}}}')]})
+    a = await SmartAI(LLM(providers()[:1], transport=http)).analyze("SOC", {7: ProfileCtx("SOC")})
+    assert a.scores == {7: (8, "")}

@@ -115,11 +115,11 @@ def mark(on: bool) -> str:
 def home_kb(user: User, is_admin: bool, theme: Theme, fresh: int) -> InlineKeyboardMarkup:
     rows = [[btn(f"👀 Смотреть вакансии · {fresh}" if fresh else "👀 Смотреть вакансии", "b:l:auto:0", BLUE)],
             [btn("🎯 Мой поиск", "s:home"), btn("⭐️ Избранное", "b:l:saved:0")],
-            [btn("✅ Мои отклики", "go:applied"), btn("🙋 Обо мне", "go:about")],
-            [btn("⚙️ Настройки", "go:settings"), btn("❓ Помощь", "go:help")],
-            [btn("▶️ Включить поиск", "go:pause", GREEN) if user.paused else btn("⏸ Пауза", "go:pause")]]
+            [btn("🙋 Обо мне", "go:about"), btn("⚙️ Настройки", "go:settings")],
+            [btn("▶️ Включить поиск", "go:pause", GREEN) if user.paused else btn("⏸ Пауза", "go:pause"),
+             btn("❓ Помощь", "go:help")]]            # «Мои отклики» всегда есть внизу
     if theme.ny:
-        rows[-1].append(btn("🎄 Новый год", "ny:home"))
+        rows.append([btn("🎄 Новый год", "ny:home")])
     if is_admin:
         rows.append([btn("🚀 Отклики", "otk:home"), btn("🛠 Управление ботом", "adm:home")])
     return markup(rows)
@@ -228,17 +228,21 @@ def salary_rows(selected: int | None, prefix: str) -> list[list[InlineKeyboardBu
 
 
 # ---------- «Мой поиск» ----------
-def search_kb(ai_on: bool, words: int) -> InlineKeyboardMarkup:
+def search_kb(ai_on: bool) -> InlineKeyboardMarkup:
     text = "✨ Описать словами или голосом" if ai_on else "✨ Описать одним сообщением"
     return markup([
         [btn(text, "s:text", BLUE)],
         [btn("💼 Кем", "s:jobs"), btn("📍 Где", "s:where")],
         [btn("🎓 Опыт", "s:level"), btn("💰 Зарплата", "s:pay")],
-        [btn("🚫 Не показывать", "s:hide"), btn("🎚 Точность", "s:fit")] if ai_on else
-        [btn("🚫 Не показывать", "s:hide")],
-        [btn(f"🔧 Все слова · {words}", "s:words")],
+        [btn("🔧 Точнее: лишнее, точность, слова", "s:more")],
         [btn("👀 Что находится", "b:l:auto:0"), HOME],
     ])
+
+
+def more_kb(ai_on: bool, words: int) -> InlineKeyboardMarkup:
+    """Тонкая настройка: большинству не нужна, поэтому убрана с главного экрана поиска."""
+    return markup([[btn("🚫 Не показывать", "s:hide")], [btn("🎚 Точность", "s:fit")] if ai_on else [],
+                   [btn(f"🔤 Все слова · {words}", "s:words")], [btn("‹ Мой поиск", "s:home")]])
 
 
 FITS = (("🌊 Больше вакансий", 3), ("⚖️ Обычная", 0), ("🎯 Только точные", 7), ("🔤 Без AI, по словам", -1))
@@ -271,19 +275,22 @@ QUIET_CHOICES = ((22, 7), (22, 8), (23, 7), (23, 8), (23, 9), (0, 8), (0, 9), (1
 
 
 def settings_kb(user: User, quiet: tuple[int, int], theme: Theme, owner: bool = False) -> InlineKeyboardMarkup:
-    def flag(text: str, name: str) -> InlineKeyboardButton:
-        on = getattr(user, name)
-        return btn(("✅ " if on else "▫️ ") + text, f"nt:{name}")
     night = f"{quiet[0]:02d}:00–{quiet[1]:02d}:00" if user.quiet else "выкл"
     return markup([
         [btn(f"🔔 Присылать: {DELIVERY.get(user.delivery, DELIVERY['now'])[0].split(' ', 1)[1].lower()}", "nt:when")],
         [btn(f"🌙 Не беспокоить: {night}", "nt:night")],
-        [flag("Утренний топ-5", "digest"), flag("Итоги недели", "weekly")],
-        [flag("Спрашивать об ответе", "remind")],
-        [btn(f"🎄 Новогодний режим: {'включён' if theme.ny else 'выключен'}", "nt:theme", GREEN if theme.ny else None)],
+        [btn("📊 Отчёты и оформление", "nt:more")],
         [btn("🚀 Отклики", "otk:home"), btn("📎 Моё резюме", "cv:home")] if owner else [],
         [HOME],
     ])
+
+
+def reports_kb(user: User, theme: Theme) -> InlineKeyboardMarkup:
+    def flag(text: str, name: str) -> list[InlineKeyboardButton]:
+        return [btn(("✅ " if getattr(user, name) else "▫️ ") + text, f"nt:{name}")]
+    return markup([flag("Утренний топ-5", "digest"), flag("Итоги недели", "weekly"), flag("Спрашивать об ответе", "remind"),
+                   [btn(f"🎄 Новогодний режим: {'включён' if theme.ny else 'выключен'}", "nt:theme", GREEN if theme.ny else None)],
+                   [btn("‹ Настройки", "go:settings")]])
 
 
 def delivery_kb(selected: str) -> InlineKeyboardMarkup:
